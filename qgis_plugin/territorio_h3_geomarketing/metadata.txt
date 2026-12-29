@@ -1,0 +1,23 @@
+[general]
+name=Território H3 — Geomarketing & Localização
+qgisMinimumVersion=3.28
+qgisMaximumVersion=4.99
+description=Plugin de geomarketing em dois estágios (Grade H3/Hexagonal, PEA-Dia, ABEP/FGV, AHP/PCA/OLS, K-Means, Isócronas OSM, Modelo de Huff, MaxCap e Relatório Executivo com Street View).
+version=1.0.0
+author=Território H3 Geomarketing
+email=geomarketing@territorioh3.local
+about=Suíte aberta de inteligência geográfica para QGIS fundamentada em Montejano & Cruz Bello (2018), Huff (1963), Roig-Tierno et al. (2013), Baviera-Puig et al. (2016), Dantas (2021) e Salgado/Libório et al. (2019). Executa sem dependências externas obrigatórias (NumPy nativo do QGIS, com suporte opcional à biblioteca h3 e fallback automático para grade hexagonal métrica SIRGAS 2000 UTM).
+tracker=https://github.com/territorio-h3/qgis-geomarketing/issues
+repository=https://github.com/territorio-h3/qgis-geomarketing
+homepage=https://github.com/territorio-h3/qgis-geomarketing
+tags=geomarketing,location intelligence,huff model,ahp,pca,h3,hexbin,isochrone,trade area,ibge,censo,site selection
+category=Analysis
+icon=icon.svg
+experimental=False
+deprecated=False
+hasProcessingProvider=yes
+supportsQt6=True
+changelog=1.0.0
+    - Versão inicial completa com 5 algoritmos na Caixa de Processamento do QGIS
+    - Estágio 1: Grade H3/Hexagonal (Geodemanda + Geocompetição + PEA-Dia + ABEP/FGV) e Score Multicritério (AHP com CR, PCA, OLS, Manual + K-Means + Áreas Brancas)
+    - Estágio 2: Áreas de Influência em 3 anéis (Isocota / Rede Viária OSM), Modelo Probabilístico de Huff + MaxCap + Similaridade e Relatório Executivo HTML/PDF com links Street View

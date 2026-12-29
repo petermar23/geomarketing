@@ -1,0 +1,415 @@
+# -*- coding: utf-8 -*-
+"""
+Algoritmo 1B — Score Multicritério (AHP / PCA / OLS / Manual), K-Means & Áreas Brancas
+Estágio 1 (Macroterritorial): calcula o índice de potencial 0–100 de cada célula da grade
+com rastreabilidade científica dos pesos (Roig-Tierno et al., 2013; Dantas, 2021), segmenta
+o território em 4 clusters K-Means e destaca Áreas Brancas fora do raio da rede atual.
+"""
+
+import json
+import numpy as np
+from qgis.PyQt.QtCore import QCoreApplication, QVariant
+from qgis.core import (
+    QgsCoordinateTransform,
+    QgsFeature,
+    QgsFeatureSink,
+    QgsField,
+    QgsFields,
+    QgsGeometry,
+    QgsProcessing,
+    QgsProcessingAlgorithm,
+    QgsProcessingParameterBoolean,
+    QgsProcessingParameterEnum,
+    QgsProcessingParameterFeatureSink,
+    QgsProcessingParameterFeatureSource,
+    QgsProcessingParameterField,
+    QgsProcessingParameterNumber,
+    QgsProcessingParameterString,
+    QgsProject,
+)
+
+from ..core.math_models import (
+    calculate_ahp_weights,
+    calculate_ols_weights,
+    calculate_pca_weights,
+    deterministic_kmeans,
+    fisher_jenks_breaks,
+    minmax_normalize,
+)
+
+
+WEIGHT_MODES = [
+    "AHP — Matriz Par-a-Par (Saaty / Roig-Tierno et al., 2013)",
+    "PCA — Componentes Principais Automático (Dantas, 2021)",
+    "Regressão OLS — Calibrado em Lojas Existentes (Faturamento)",
+    "Manual — Pesos Explícitos Informados",
+]
+
+DEMOG_BASES = [
+    "PEA-Dia (Fluxo diurno / passagem — cafeterias, farmácias)",
+    "População Residente (Vizinhança recorrente — academias, mercados)",
+    "Híbrido (50% PEA-Dia + 50% Residente)",
+]
+
+COMP_POLARITY = [
+    "Evitar saturação (menos concorrentes = maior score)",
+    "Confrontar / Aglomerar (mais concorrentes = maior atração — Hotelling)",
+]
+
+CLUSTER_NAMES = [
+    "Cluster 1 · Polo de Alto Potencial",
+    "Cluster 2 · Eixo Residencial Qualificado",
+    "Cluster 3 · Fluxo Comercial Popular",
+    "Cluster 4 · Expansão / Baixa Densidade",
+]
+
+DEFAULT_AHP_JSON = json.dumps(
+    [
+        [1, 1.5, 2, 3],
+        [0.6667, 1, 1.5, 2],
+        [0.5, 0.6667, 1, 1.5],
+        [0.3333, 0.5, 0.6667, 1],
+    ]
+)
+
+
+class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
+    INPUT_GRID = "INPUT_GRID"
+    INPUT_STORES = "INPUT_STORES"
+    FIELD_STORE_REVENUE = "FIELD_STORE_REVENUE"
+    DEMOG_BASE = "DEMOG_BASE"
+    WEIGHT_MODE = "WEIGHT_MODE"
+    COMP_MODE = "COMP_MODE"
+    AHP_MATRIX_JSON = "AHP_MATRIX_JSON"
+    W_DEMOG = "W_DEMOG"
+    W_INCOME = "W_INCOME"
+    W_POIS = "W_POIS"
+    W_COMP = "W_COMP"
+    WHITESPACE_RADIUS_M = "WHITESPACE_RADIUS_M"
+    WHITESPACE_MIN_SCORE = "WHITESPACE_MIN_SCORE"
+    OUTPUT = "OUTPUT"
+
+    def tr(self, text):
+        return QCoreApplication.translate("PesosScoreMulticriterioAlgorithm", text)
+
+    def name(self):
+        return "pesos_score"
+
+    def displayName(self):
+        return self.tr("1B · Score Multicritério (AHP / PCA / OLS) & K-Means")
+
+    def group(self):
+        return self.tr("Estágio 1 — Triagem Macroterritorial")
+
+    def groupId(self):
+        return "estagio_1_macro"
+
+    def shortHelpString(self):
+        return self.tr(
+            "Calcula o Score Territorial (0–100) sobre a Grade Hexagonal gerada no passo 1A. "
+            "Permite obter pesos via AHP (com validação automática da Razão de Consistência CR < 0,10), "
+            "PCA (Dantas, 2021), Regressão OLS em lojas existentes ou Manual. Também executa "
+            "segmentação K-Means (4 clusters), calcula classes Fisher-Jenks e sinaliza Áreas Brancas."
+        )
+
+    def createInstance(self):
+        return PesosScoreMulticriterioAlgorithm()
+
+    def initAlgorithm(self, config=None):
+        self.addParameter(
+            QgsProcessingParameterFeatureSource(
+                self.INPUT_GRID,
+                self.tr("Grade Hexagonal (saída do Algoritmo 1A)"),
+                [QgsProcessing.TypeVectorPolygon],
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterEnum(
+                self.DEMOG_BASE,
+                self.tr("Base Demográfica da Análise (Armadilha 1)"),
+                options=DEMOG_BASES,
+                defaultValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterEnum(
+                self.WEIGHT_MODE,
+                self.tr("Método Científico de Obtenção dos Pesos"),
+                options=WEIGHT_MODES,
+                defaultValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterEnum(
+                self.COMP_MODE,
+                self.tr("Polaridade da Concorrência"),
+                options=COMP_POLARITY,
+                defaultValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.AHP_MATRIX_JSON,
+                self.tr("Matriz AHP 4x4 JSON [Demografia, Renda, POIs, Concorrência]"),
+                defaultValue=DEFAULT_AHP_JSON,
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterFeatureSource(
+                self.INPUT_STORES,
+                self.tr("Lojas Próprias Existentes (para OLS e Áreas Brancas)"),
+                [QgsProcessing.TypeVectorPoint],
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterField(
+                self.FIELD_STORE_REVENUE,
+                self.tr("Campo de Faturamento Mensal das Lojas (para OLS)"),
+                parentLayerParameterName=self.INPUT_STORES,
+                type=QgsProcessingParameterField.Numeric,
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.W_DEMOG,
+                self.tr("Peso Manual — Demografia (%)"),
+                type=QgsProcessingParameterNumber.Double,
+                defaultValue=35.0,
+                minValue=0.0,
+                maxValue=100.0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.W_INCOME,
+                self.tr("Peso Manual — Renda / Aderência (%)"),
+                type=QgsProcessingParameterNumber.Double,
+                defaultValue=30.0,
+                minValue=0.0,
+                maxValue=100.0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.W_POIS,
+                self.tr("Peso Manual — POIs / Polos Geradores (%)"),
+                type=QgsProcessingParameterNumber.Double,
+                defaultValue=20.0,
+                minValue=0.0,
+                maxValue=100.0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.W_COMP,
+                self.tr("Peso Manual — Concorrência (%)"),
+                type=QgsProcessingParameterNumber.Double,
+                defaultValue=15.0,
+                minValue=0.0,
+                maxValue=100.0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.WHITESPACE_RADIUS_M,
+                self.tr("Raio de Cobertura das Lojas Atuais p/ Áreas Brancas (m)"),
+                type=QgsProcessingParameterNumber.Double,
+                defaultValue=1500.0,
+                minValue=100.0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.WHITESPACE_MIN_SCORE,
+                self.tr("Score Mínimo para classificar Área Branca (0–100)"),
+                type=QgsProcessingParameterNumber.Double,
+                defaultValue=65.0,
+                minValue=0.0,
+                maxValue=100.0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterFeatureSink(
+                self.OUTPUT,
+                self.tr("Grade Hexagonal — Score, Clusters K-Means & Áreas Brancas"),
+                QgsProcessing.TypeVectorPolygon,
+            )
+        )
+
+    def processAlgorithm(self, parameters, context, feedback):
+        grid_source = self.parameterAsSource(parameters, self.INPUT_GRID, context)
+        stores_source = self.parameterAsSource(parameters, self.INPUT_STORES, context)
+        rev_field = self.parameterAsString(parameters, self.FIELD_STORE_REVENUE, context)
+        demog_idx = self.parameterAsEnum(parameters, self.DEMOG_BASE, context)
+        weight_idx = self.parameterAsEnum(parameters, self.WEIGHT_MODE, context)
+        comp_idx = self.parameterAsEnum(parameters, self.COMP_MODE, context)
+        ahp_raw = self.parameterAsString(parameters, self.AHP_MATRIX_JSON, context)
+        ws_radius = self.parameterAsDouble(parameters, self.WHITESPACE_RADIUS_M, context)
+        ws_min_score = self.parameterAsDouble(parameters, self.WHITESPACE_MIN_SCORE, context)
+
+        feats = list(grid_source.getFeatures())
+        if not feats:
+            feedback.reportError("A camada de grade de entrada está vazia.")
+            return {}
+
+        demog_vals, inc_vals, pois_vals, comp_vals = [], [], [], []
+        for f in feats:
+            pop = float(f["pop_res"] or 0.0) if "pop_res" in f.fields().names() else 0.0
+            pea = float(f["pea_dia"] or 0.0) if "pea_dia" in f.fields().names() else pop
+            if demog_idx == 0:
+                demog_vals.append(pea)
+            elif demog_idx == 1:
+                demog_vals.append(pop)
+            else:
+                demog_vals.append(0.5 * pea + 0.5 * pop)
+
+            inc_vals.append(float(f["renda_media"] or 0.0) if "renda_media" in f.fields().names() else 0.0)
+            pois_vals.append(float(f["pois_cnt"] or 0.0) if "pois_cnt" in f.fields().names() else 0.0)
+            comp_vals.append(float(f["conc_cnt"] or 0.0) if "conc_cnt" in f.fields().names() else 0.0)
+
+        n_demog = minmax_normalize(demog_vals)
+        n_inc = minmax_normalize(inc_vals)
+        n_pois = minmax_normalize(pois_vals)
+        n_comp = minmax_normalize(comp_vals, invert=(comp_idx == 0))
+
+        feat_matrix = np.column_stack([n_demog, n_inc, n_pois, n_comp])
+
+        # Cálculo de pesos conforme método científico selecionado
+        method_label = ""
+        if weight_idx == 0:  # AHP
+            matrix = json.loads(ahp_raw) if ahp_raw else json.loads(DEFAULT_AHP_JSON)
+            ahp = calculate_ahp_weights(matrix)
+            weights = ahp["weights"]
+            method_label = f"AHP (CR={ahp['cr']:.3f})"
+            feedback.pushInfo(
+                f"AHP calculado: pesos={[round(w*100,1) for w in weights]}% | "
+                f"lambda_max={ahp['lambda_max']} | CR={ahp['cr']} "
+                f"({'CONSISTENTE' if ahp['is_consistent'] else 'ATENÇÃO: CR >= 0.10, revisar matriz!'})"
+            )
+        elif weight_idx == 1:  # PCA
+            pca = calculate_pca_weights(feat_matrix)
+            weights = pca["weights"]
+            method_label = f"PCA (VarPC1={pca['explained_variance_ratio']*100:.1f}%)"
+            feedback.pushInfo(
+                f"PCA (Dantas, 2021): pesos={[round(w*100,1) for w in weights]}% | "
+                f"variância explicada PC1={pca['explained_variance_ratio']*100:.1f}%"
+            )
+        elif weight_idx == 2 and stores_source is not None and rev_field:  # OLS
+            crs = grid_source.sourceCrs()
+            xform = (
+                QgsCoordinateTransform(stores_source.sourceCrs(), crs, QgsProject.instance())
+                if stores_source.sourceCrs() != crs
+                else None
+            )
+            store_x, store_y = [], []
+            for sf in stores_source.getFeatures():
+                if not sf.hasGeometry() or sf[rev_field] is None:
+                    continue
+                sg = QgsGeometry(sf.geometry())
+                if xform:
+                    sg.transform(xform)
+                # Encontra célula contendo a loja
+                for idx_f, gf in enumerate(feats):
+                    if gf.geometry().intersects(sg):
+                        store_x.append(feat_matrix[idx_f])
+                        store_y.append(float(sf[rev_field]))
+                        break
+            ols = calculate_ols_weights(store_x, store_y)
+            weights = ols["weights"]
+            method_label = f"OLS (R2={ols['r2']:.2f})"
+            feedback.pushInfo(f"Regressão OLS calibrada em {len(store_y)} lojas: R²={ols['r2']} | pesos={weights}")
+            if ols.get("warning"):
+                feedback.pushWarning(str(ols["warning"]))
+        else:  # Manual
+            raw_w = [
+                self.parameterAsDouble(parameters, self.W_DEMOG, context),
+                self.parameterAsDouble(parameters, self.W_INCOME, context),
+                self.parameterAsDouble(parameters, self.W_POIS, context),
+                self.parameterAsDouble(parameters, self.W_COMP, context),
+            ]
+            s = sum(raw_w)
+            weights = [w / s for w in raw_w] if s > 0 else [0.25, 0.25, 0.25, 0.25]
+            method_label = "Manual"
+            feedback.pushInfo(f"Pesos manuais normalizados: {[round(w*100,1) for w in weights]}%")
+
+        w_vec = np.asarray(weights, dtype=np.float64)
+        scores = np.clip(feat_matrix @ w_vec, 0.0, 100.0)
+
+        # Clusterização K-Means determinística (4 arquétipos)
+        cluster_ids, _ = deterministic_kmeans(feat_matrix, k=4)
+
+        # Quebras naturais Fisher-Jenks 1D (5 classes)
+        jenks_breaks = fisher_jenks_breaks(scores.tolist(), n_classes=5)
+        feedback.pushInfo(f"Quebras Naturais Fisher-Jenks (Score 0-100): {jenks_breaks}")
+
+        # Coordenadas das lojas atuais p/ Áreas Brancas
+        store_geoms = []
+        if stores_source is not None:
+            crs = grid_source.sourceCrs()
+            xform = (
+                QgsCoordinateTransform(stores_source.sourceCrs(), crs, QgsProject.instance())
+                if stores_source.sourceCrs() != crs
+                else None
+            )
+            for sf in stores_source.getFeatures():
+                if not sf.hasGeometry():
+                    continue
+                sg = QgsGeometry(sf.geometry())
+                if xform:
+                    sg.transform(xform)
+                store_geoms.append(sg)
+
+        out_fields = QgsFields(grid_source.fields())
+        for name, qtype in [
+            ("score_h3", QVariant.Double),
+            ("classe_jenks", QVariant.Int),
+            ("cluster_id", QVariant.Int),
+            ("cluster_nome", QVariant.String),
+            ("area_branca", QVariant.Int),
+            ("dist_loja_m", QVariant.Double),
+            ("metodo_pesos", QVariant.String),
+        ]:
+            if out_fields.indexFromName(name) == -1:
+                out_fields.append(QgsField(name, qtype))
+
+        sink, dest_id = self.parameterAsSink(
+            parameters, self.OUTPUT, context, out_fields, grid_source.wkbType(), grid_source.sourceCrs()
+        )
+
+        # Conversão aproximada de raio caso a camada esteja em graus (EPSG:4326)
+        effective_radius = ws_radius / 111320.0 if grid_source.sourceCrs().isGeographic() else ws_radius
+
+        total = len(feats)
+        for i, feat in enumerate(feats):
+            if feedback.isCanceled():
+                break
+
+            sc = round(float(scores[i]), 2)
+            j_class = 1
+            for b_idx in range(1, len(jenks_breaks)):
+                if sc >= jenks_breaks[b_idx - 1]:
+                    j_class = b_idx
+            c_id = int(cluster_ids[i])
+            c_name = CLUSTER_NAMES[c_id] if c_id < len(CLUSTER_NAMES) else f"Cluster {c_id + 1}"
+
+            centroid = feat.geometry().centroid()
+            if store_geoms:
+                min_d = min(centroid.distance(sg) for sg in store_geoms)
+                min_d_m = min_d * 111320.0 if grid_source.sourceCrs().isGeographic() else min_d
+            else:
+                min_d_m = 99999.0
+
+            is_white_space = 1 if (sc >= ws_min_score and min_d_m >= ws_radius) else 0
+
+            new_feat = QgsFeature(out_fields)
+            new_feat.setGeometry(feat.geometry())
+            attrs = list(feat.attributes())
+            attrs.extend([sc, j_class, c_id + 1, c_name, is_white_space, round(min_d_m, 1), method_label])
+            new_feat.setAttributes(attrs)
+            sink.addFeature(new_feat, QgsFeatureSink.FastInsert)
+            feedback.setProgress(int((i + 1) / total * 100))
+
+        return {self.OUTPUT: dest_id}

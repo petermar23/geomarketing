@@ -1,0 +1,6 @@
+{
+  "name": "Território H3 — Simulador de Localizações & Geomarketing",
+  "description": "Plataforma de inteligência geográfica com grade hexagonal H3, score ponderado configurável, benchmarking comercial, análise de sobreposição territorial, matriz dos 4 Ps geográficos e relatórios executivos com Street View.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
