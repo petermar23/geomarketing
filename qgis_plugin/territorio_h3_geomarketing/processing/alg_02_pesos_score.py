@@ -38,6 +38,27 @@ from ..core.math_models import (
 )
 
 
+BUSINESS_PRESETS = [
+    "Personalizado (usar parâmetros manuais / AHP / PCA / OLS abaixo)",
+    "Creche / Escola Infantil (Residente · Famílias · Evitar concorrência)",
+    "Lanchonete / Hot Dog (Híbrido · Alto fluxo & POIs · Confrontar)",
+    "Academia de Bairro (Residente · Renda & Moradores · Evitar concorrência)",
+    "Cafeteria / Padaria (PEA-Dia · Renda & Fluxo · Evitar concorrência)",
+    "Farmácia / Drogaria (Híbrido · Fluxo & POIs · Confrontar)",
+    "Mercado / Conveniência (Residente · Baixa concorrência · Evitar)",
+]
+
+# Mapeamento (demog_idx, comp_idx, [w_demog, w_income, w_pois, w_comp], rotulo)
+# demog_idx: 0=PEA-Dia, 1=Residente, 2=Hibrido | comp_idx: 0=Evitar, 1=Confrontar
+BUSINESS_PRESET_CONFIGS = {
+    1: (1, 0, [0.47, 0.18, 0.12, 0.23], "Perfil: Creche / Escola Infantil"),
+    2: (2, 1, [0.31, 0.13, 0.37, 0.19], "Perfil: Lanchonete / Hot Dog"),
+    3: (1, 0, [0.39, 0.28, 0.11, 0.22], "Perfil: Academia de Bairro"),
+    4: (0, 0, [0.28, 0.33, 0.28, 0.11], "Perfil: Cafeteria / Padaria"),
+    5: (2, 1, [0.33, 0.20, 0.27, 0.20], "Perfil: Farmácia / Drogaria"),
+    6: (1, 0, [0.41, 0.18, 0.18, 0.23], "Perfil: Mercado / Conveniência"),
+}
+
 WEIGHT_MODES = [
     "AHP — Matriz Par-a-Par (Saaty / Roig-Tierno et al., 2013)",
     "PCA — Componentes Principais Automático (Dantas, 2021)",
@@ -75,6 +96,7 @@ DEFAULT_AHP_JSON = json.dumps(
 
 class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
     INPUT_GRID = "INPUT_GRID"
+    BUSINESS_PRESET = "BUSINESS_PRESET"
     INPUT_STORES = "INPUT_STORES"
     FIELD_STORE_REVENUE = "FIELD_STORE_REVENUE"
     DEMOG_BASE = "DEMOG_BASE"
@@ -121,6 +143,14 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
                 self.INPUT_GRID,
                 self.tr("Grade Hexagonal (saída do Algoritmo 1A)"),
                 [QgsProcessing.TypeVectorPolygon],
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterEnum(
+                self.BUSINESS_PRESET,
+                self.tr("Perfil Pronto de Negócio (Opcional — facilita para iniciantes)"),
+                options=BUSINESS_PRESETS,
+                defaultValue=0,
             )
         )
         self.addParameter(
@@ -241,6 +271,7 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
 
     def processAlgorithm(self, parameters, context, feedback):
         grid_source = self.parameterAsSource(parameters, self.INPUT_GRID, context)
+        preset_idx = self.parameterAsEnum(parameters, self.BUSINESS_PRESET, context)
         stores_source = self.parameterAsSource(parameters, self.INPUT_STORES, context)
         rev_field = self.parameterAsString(parameters, self.FIELD_STORE_REVENUE, context)
         demog_idx = self.parameterAsEnum(parameters, self.DEMOG_BASE, context)
@@ -249,6 +280,16 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
         ahp_raw = self.parameterAsString(parameters, self.AHP_MATRIX_JSON, context)
         ws_radius = self.parameterAsDouble(parameters, self.WHITESPACE_RADIUS_M, context)
         ws_min_score = self.parameterAsDouble(parameters, self.WHITESPACE_MIN_SCORE, context)
+
+        preset_weights = None
+        preset_label = None
+        if preset_idx in BUSINESS_PRESET_CONFIGS:
+            demog_idx, comp_idx, preset_weights, preset_label = BUSINESS_PRESET_CONFIGS[preset_idx]
+            feedback.pushInfo(
+                f"Aplicando {preset_label} -> Base={DEMOG_BASES[demog_idx]} | "
+                f"Concorrência={COMP_POLARITY[comp_idx]} | "
+                f"Pesos={[round(w * 100, 1) for w in preset_weights]}%"
+            )
 
         feats = list(grid_source.getFeatures())
         if not feats:
@@ -277,9 +318,12 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
 
         feat_matrix = np.column_stack([n_demog, n_inc, n_pois, n_comp])
 
-        # Cálculo de pesos conforme método científico selecionado
+        # Cálculo de pesos conforme perfil pronto ou método científico selecionado
         method_label = ""
-        if weight_idx == 0:  # AHP
+        if preset_weights is not None:
+            weights = preset_weights
+            method_label = preset_label or "Perfil de Negócio"
+        elif weight_idx == 0:  # AHP
             matrix = json.loads(ahp_raw) if ahp_raw else json.loads(DEFAULT_AHP_JSON)
             ahp = calculate_ahp_weights(matrix)
             weights = ahp["weights"]

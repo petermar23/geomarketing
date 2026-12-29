@@ -55,7 +55,15 @@ export type MapMetricLayer =
 
 export type WeightCalibrationMethod = 'manual' | 'ahp' | 'pca';
 
-export type AppView = 'mapa' | 'comparativo' | 'lojas' | 'estrategia';
+export type AppView = 'inicio' | 'mapa' | 'comparativo' | 'lojas' | 'estrategia';
+
+export type BusinessUseCaseId =
+  | 'creche'
+  | 'hotdog_lanchonete'
+  | 'academia_bairro'
+  | 'cafeteria_padaria'
+  | 'farmacia'
+  | 'mercado_bairro';
 
 export interface ScoreWeights {
   demografia: number;

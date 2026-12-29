@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import { CITY_PRESETS, TERRITORIAL_STRATEGIES } from './data/cities';
+import {
+  BUSINESS_USE_CASES,
+  BusinessUseCasePreset,
+  CITY_PRESETS,
+  TERRITORIAL_STRATEGIES,
+} from './data/cities';
 import {
   computeClassification,
   computeStoreOverlaps,
@@ -15,6 +20,7 @@ import {
   calculatePcaWeights,
 } from './engine/huffAhpEngine';
 import { buildTradeArea, detectWhiteSpaces } from './engine/tradeAreaEngine';
+import { BasicGuidedView } from './components/BasicGuidedView';
 import { ComparisonView } from './components/ComparisonView';
 import { LeftControlRail } from './components/LeftControlRail';
 import { MapWorkspace } from './components/MapWorkspace';
@@ -24,6 +30,7 @@ import { StrategyMatrixView } from './components/StrategyMatrixView';
 import { TopBar } from './components/TopBar';
 import {
   AppView,
+  BusinessUseCaseId,
   CandidatePoint,
   ExistingStore,
   GeocodingPrecision,
@@ -37,28 +44,28 @@ import { downloadTextFile, generateExecutiveReportHtml } from './utils/reportGen
 const STORAGE_KEY = 'territorio_h3_state_v1';
 
 const DEFAULT_CONFIG: StudyConfig = {
-  cityId: 'campo-grande-ms',
+  cityId: 'bonito-ms',
   resolution: 9,
-  strategy: 'concentrar_intraurbana',
+  strategy: 'pulverizar_oportunidade',
   businessArea: 'expansao',
   criterion: 'abep',
-  targetClassAbep: 'B1',
-  targetClassFgv: 'B',
-  demographicBase: 'pea_dia',
+  targetClassAbep: 'C1',
+  targetClassFgv: 'C',
+  demographicBase: 'residente',
   competitionMode: 'evitar',
   classificationMethod: 'jenks',
   paletteMode: 'diverging',
   manualBreaks: [40, 55, 70, 82],
   weights: {
-    demografia: 25,
-    renda: 30,
-    pois: 25,
-    concorrencia: 10,
-    acessibilidade: 10,
+    demografia: 40,
+    renda: 15,
+    pois: 10,
+    concorrencia: 20,
+    acessibilidade: 15,
   },
   weightMethod: 'manual',
   ahpMatrix: DEFAULT_AHP_MATRIX,
-  huffBeta: 2.0,
+  huffBeta: 2.3,
   huffCandidateAttr: 120,
   activeLayer: 'score',
   showHexGrid: true,
@@ -67,10 +74,10 @@ const DEFAULT_CONFIG: StudyConfig = {
   showCandidates: true,
   showWhiteSpaces: false,
   tradeAreaMode: 'isocrona',
-  tradeAreaPrimaryMinutes: 8,
+  tradeAreaPrimaryMinutes: 10,
   minViableRevenue: 240000,
   studyObjective:
-    'Qual endereço concentra mais público-alvo aderente (PEA-Dia + Renda) dentro da área de influência, sem canibalizar a rede atual?',
+    'Em Bonito (MS), quais bairros concentram mais moradores e famílias a até 10 minutos, com menor concorrência para instalar uma Creche?',
 };
 
 interface PersistedData {
@@ -111,7 +118,8 @@ function loadInitialState(): PersistedData {
 export default function App() {
   const initial = useMemo(() => loadInitialState(), []);
 
-  const [activeView, setActiveView] = useState<AppView>('mapa');
+  const [activeView, setActiveView] = useState<AppView>('inicio');
+  const [activeUseCaseId, setActiveUseCaseId] = useState<BusinessUseCaseId>('creche');
   const [config, setConfig] = useState<StudyConfig>(initial.config);
   const [candidatesByCity, setCandidatesByCity] = useState<Record<string, CandidatePoint[]>>(
     initial.candidatesByCity
@@ -248,6 +256,37 @@ export default function App() {
 
   const handleUpdateConfig = (patch: Partial<StudyConfig>) => {
     setConfig((prev) => ({ ...prev, ...patch }));
+  };
+
+  const handleSelectUseCase = (preset: BusinessUseCasePreset) => {
+    setActiveUseCaseId(preset.id);
+    setConfig((prev) => ({
+      ...prev,
+      demographicBase: preset.demographicBase,
+      targetClassAbep: preset.targetClassAbep,
+      targetClassFgv: preset.targetClassFgv,
+      competitionMode: preset.competitionMode,
+      resolution: preset.resolution,
+      tradeAreaMode: preset.tradeAreaMode,
+      tradeAreaPrimaryMinutes: preset.tradeAreaPrimaryMinutes,
+      huffBeta: preset.huffBeta,
+      weights: { ...preset.weights },
+      weightMethod: 'manual',
+      strategy: preset.strategy,
+      activeLayer: 'score',
+      studyObjective: preset.questionTemplate(`${activeCity.name} (${activeCity.state})`),
+    }));
+  };
+
+  const handleSelectCityFromHome = (cityId: string) => {
+    const nextCity = CITY_PRESETS.find((c) => c.id === cityId) ?? activeCity;
+    const currentPreset =
+      BUSINESS_USE_CASES.find((u) => u.id === activeUseCaseId) ?? BUSINESS_USE_CASES[0];
+    setConfig((prev) => ({
+      ...prev,
+      cityId,
+      studyObjective: currentPreset.questionTemplate(`${nextCity.name} (${nextCity.state})`),
+    }));
   };
 
   const handleApplyStrategy = (strategyId: TerritorialStrategyId) => {
@@ -489,6 +528,27 @@ export default function App() {
         overlapCount={overlaps.length}
         onExportReport={handleExportHtmlReport}
       />
+
+      {activeView === 'inicio' && (
+        <BasicGuidedView
+          city={activeCity}
+          config={config}
+          activeUseCaseId={activeUseCaseId}
+          grid={grid}
+          candidates={evaluatedCandidates}
+          whiteSpaceCount={whiteSpaces.length}
+          onSelectCity={handleSelectCityFromHome}
+          onSelectUseCase={handleSelectUseCase}
+          onPromoteHexAndOpenMap={handlePromoteHexToCandidate}
+          onOpenCandidateOnMap={(id) => {
+            setSelectedCandidateId(id);
+            setSelectedHexId(null);
+            setActiveView('mapa');
+          }}
+          onOpenMap={() => setActiveView('mapa')}
+          onOpenComparison={() => setActiveView('comparativo')}
+        />
+      )}
 
       {activeView === 'mapa' && (
         <main className="flex-1 min-h-0 flex overflow-hidden">

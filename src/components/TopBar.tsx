@@ -17,13 +17,14 @@ export function TopBar({
   onExportReport,
 }: TopBarProps) {
   const navItems: { id: AppView; label: string }[] = [
+    { id: 'inicio', label: 'Início · Dados Básicos' },
     { id: 'mapa', label: 'Mapa & Grade H3' },
     { id: 'comparativo', label: `Comparativo (${candidateCount})` },
     {
       id: 'lojas',
       label: overlapCount > 0 ? `Lojas & Sobreposição (${overlapCount})` : 'Lojas & Sobreposição',
     },
-    { id: 'estrategia', label: 'Matriz 4 Ps & Método' },
+    { id: 'estrategia', label: 'Avançado · AHP / Huff' },
   ];
 
   return (
@@ -31,7 +32,7 @@ export function TopBar({
       {/* Zone 1: Single-line brand wordmark */}
       <button
         type="button"
-        onClick={() => onChangeView('mapa')}
+        onClick={() => onChangeView('inicio')}
         className="flex items-center gap-2.5 text-slate-900 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 rounded-md"
       >
         <Hexagon className="w-5 h-5 text-teal-700 stroke-[2.2]" />
