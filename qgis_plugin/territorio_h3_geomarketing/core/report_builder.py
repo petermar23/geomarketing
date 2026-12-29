@@ -18,10 +18,19 @@ def build_google_maps_url(lat: float, lng: float) -> str:
     return f"https://www.google.com/maps/search/?api=1&query={lat:.6f},{lng:.6f}"
 
 
+def format_int_br(value: float) -> str:
+    """Formata número inteiro no padrão PT-BR (1.234)."""
+    return f"{int(round(float(value))):,}".replace(",", ".")
+
+
+def format_float_br(value: float, decimals: int = 1) -> str:
+    """Formata número decimal no padrão PT-BR (1.234,5)."""
+    return f"{float(value):,.{decimals}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
 def format_brl(value: float) -> str:
-    """Formata valor em Real brasileiro (R$ 1.234,56)."""
-    formatted = f"{value:,.0f}".replace(",", ".")
-    return f"R$ {formatted}"
+    """Formata valor em Real brasileiro (R$ 1.234)."""
+    return f"R$ {format_int_br(value)}"
 
 
 def diagnose_four_ps(row: Dict[str, object], ticket_medio: float) -> Dict[str, str]:
@@ -35,19 +44,19 @@ def diagnose_four_ps(row: Dict[str, object], ticket_medio: float) -> Dict[str, s
     classe = str(row.get("classe_socio", "C"))
 
     praca = (
-        f"Score {score:.1f}/100 com {conc} concorrente(s) na área de influência e "
-        f"{overlap:.1f}% de canibalização estimada sobre a rede própria."
+        f"Score {format_float_br(score, 1)}/100 com {conc} concorrente(s) na área de influência e "
+        f"{format_float_br(overlap, 1)}% de canibalização estimada sobre a rede própria."
     )
     if pea_dia > pop_res * 1.15:
         produto = (
-            f"Predomínio de PEA-Dia ({int(pea_dia):,} vs. {int(pop_res):,} residentes): "
+            f"Predomínio de PEA-Dia ({format_int_br(pea_dia)} vs. {format_int_br(pop_res)} residentes): "
             "priorizar conveniência rápida, ticket de trajeto casa-trabalho e giro diurno."
-        ).replace(",", ".")
+        )
     else:
         produto = (
-            f"Predomínio residencial ({int(pop_res):,} moradores): "
+            f"Predomínio residencial ({format_int_br(pop_res)} moradores): "
             "priorizar recorrência semanal, fidelização de vizinhança e abastecimento doméstico."
-        ).replace(",", ".")
+        )
 
     if ticket_medio > 0 and renda > 0 and (ticket_medio / renda) > 0.025:
         preco = (
@@ -81,7 +90,11 @@ def build_executive_html_report(
     now_str = datetime.now().strftime("%d/%m/%Y %H:%M")
     sorted_cands = sorted(
         candidates,
-        key=lambda c: (float(c.get("huff_demanda", 0.0)), float(c.get("score_h3", 0.0))),
+        key=lambda c: (
+            float(c.get("ganho_liquido", c.get("huff_demanda", 0.0))),
+            float(c.get("huff_demanda", 0.0)),
+            float(c.get("score_h3", 0.0)),
+        ),
         reverse=True,
     )
 
@@ -89,16 +102,19 @@ def build_executive_html_report(
     if top:
         recommendation = (
             f"O ponto prioritário é <strong>{html.escape(str(top.get('nome', 'Candidato #1')))}</strong> "
-            f"(Score H3 {float(top.get('score_h3', 0)):.1f}/100, Classe {html.escape(str(top.get('classe_socio', '-')))}, "
-            f"demanda Huff estimada de <strong>{int(float(top.get('huff_demanda', 0))):,}</strong> "
-            f"com <strong>{float(top.get('canibalizacao_pct', 0)):.1f}%</strong> de canibalização)."
-        ).replace(",", ".")
+            f"(Score H3 {format_float_br(float(top.get('score_h3', 0)), 1)}/100, Classe {html.escape(str(top.get('classe_socio', '-')))}, "
+            f"ganho líquido estimado de <strong>{format_int_br(float(top.get('ganho_liquido', top.get('huff_demanda', 0))))}</strong>, "
+            f"demanda Huff total de <strong>{format_int_br(float(top.get('huff_demanda', 0)))}</strong> "
+            f"e <strong>{format_float_br(float(top.get('canibalizacao_pct', 0)), 1)}%</strong> de canibalização)."
+        )
     else:
         recommendation = "Nenhum ponto candidato encontrado na camada de entrada."
 
     rows_html = []
     cards_html = []
-    for rank, cand in enumerate(sorted_cands, start=1):
+    for idx_rank, cand in enumerate(sorted_cands, start=1):
+        rank_val = int(cand.get("rank", 0) or 0)
+        rank = rank_val if rank_val > 0 else idx_rank
         lat = float(cand.get("lat", 0.0))
         lng = float(cand.get("lng", 0.0))
         sv_url = build_street_view_url(lat, lng)
@@ -110,21 +126,21 @@ def build_executive_html_report(
             <tr>
               <td><strong>#{rank}</strong> {html.escape(str(cand.get('nome', f'Ponto {rank}')))}<br>
                   <span class="muted">{lat:.5f}, {lng:.5f}</span></td>
-              <td class="num"><strong>{float(cand.get('score_h3', 0)):.1f}</strong></td>
-              <td class="num">{int(float(cand.get('pea_dia', 0))):,}</td>
-              <td class="num">{int(float(cand.get('pop_res', 0))):,}</td>
+              <td class="num"><strong>{format_float_br(float(cand.get('score_h3', 0)), 1)}</strong></td>
+              <td class="num">{format_int_br(float(cand.get('pea_dia', 0)))}</td>
+              <td class="num">{format_int_br(float(cand.get('pop_res', 0)))}</td>
               <td class="num">{format_brl(float(cand.get('renda_media', 0)))}<br>
                   <span class="muted">Classe {html.escape(str(cand.get('classe_socio', '-')))}</span></td>
-              <td class="num">{int(float(cand.get('huff_demanda', 0))):,}<br>
-                  <span class="muted">{float(cand.get('huff_share_pct', 0)):.1f}% share</span></td>
-              <td class="num">{float(cand.get('canibalizacao_pct', 0)):.1f}%</td>
-              <td class="num">{float(cand.get('similaridade', 0)):.1f}</td>
+              <td class="num">{format_int_br(float(cand.get('huff_demanda', 0)))}<br>
+                  <span class="muted">{format_float_br(float(cand.get('huff_share_pct', 0)), 1)}% share · +{format_int_br(float(cand.get('ganho_liquido', cand.get('huff_demanda', 0))))} líq.</span></td>
+              <td class="num">{format_float_br(float(cand.get('canibalizacao_pct', 0)), 1)}%</td>
+              <td class="num">{format_float_br(float(cand.get('similaridade', 0)), 1)}</td>
               <td>
                 <a class="btn" href="{sv_url}" target="_blank" rel="noopener">Street View</a>
                 <a class="link" href="{gm_url}" target="_blank" rel="noopener">Maps</a>
               </td>
             </tr>
-            """.replace(",", ".")
+            """
         )
 
         cards_html.append(

@@ -3,7 +3,7 @@ name=Território H3 — Geomarketing & Localização
 qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 description=Plugin de geomarketing em dois estágios (Grade H3/Hexagonal, PEA-Dia, ABEP/FGV, AHP/PCA/OLS, K-Means, Isócronas OSM, Modelo de Huff, MaxCap e Relatório Executivo com Street View).
-version=1.1.0
+version=1.2.0
 author=Território H3 Geomarketing
 email=geomarketing@territorioh3.local
 about=Suíte aberta de inteligência geográfica para QGIS fundamentada em Montejano & Cruz Bello (2018), Huff (1963), Roig-Tierno et al. (2013), Baviera-Puig et al. (2016), Dantas (2021) e Salgado/Libório et al. (2019). Executa sem dependências externas obrigatórias (NumPy nativo do QGIS, com suporte opcional à biblioteca h3 e fallback automático para grade hexagonal métrica SIRGAS 2000 UTM).
@@ -17,7 +17,9 @@ experimental=False
 deprecated=False
 hasProcessingProvider=yes
 supportsQt6=True
-changelog=1.1.0
+changelog=1.2.0
+    - Homologação Geo-Peter (MS/SP): SIRGAS 2000 UTM dinâmico (substituindo EPSG:3857), compatibilidade Qt5/Qt6 (QMetaType.Type), context.transformContext() thread-safe, pré-filtro espacial 4 GB RAM, preservação de nulos/sigilo IBGE, correção das URLs Google Street View/Maps, coerência de ranking 2B->2C, proteção contra escrita em dados_brutos e conector nativo infrastructure/geopeter_connector.py
+    1.1.0
     - Adicionados 6 Perfis Prontos de Negócio no Algoritmo 1B (Creche / Escola Infantil, Lanchonete / Hot Dog, Academia de Bairro, Cafeteria / Padaria, Farmácia / Drogaria e Mercado / Conveniência) com configuração automática de base demográfica, polaridade de concorrência e pesos
     1.0.0
     - Versão inicial completa com 5 algoritmos na Caixa de Processamento do QGIS

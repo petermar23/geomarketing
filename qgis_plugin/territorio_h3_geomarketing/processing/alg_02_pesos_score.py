@@ -8,24 +8,23 @@ o território em 4 clusters K-Means e destaca Áreas Brancas fora do raio da red
 
 import json
 import numpy as np
-from qgis.PyQt.QtCore import QCoreApplication, QVariant
+from qgis.PyQt.QtCore import QCoreApplication
 from qgis.core import (
     QgsCoordinateTransform,
     QgsFeature,
     QgsFeatureSink,
-    QgsField,
     QgsFields,
     QgsGeometry,
     QgsProcessing,
     QgsProcessingAlgorithm,
-    QgsProcessingParameterBoolean,
+    QgsProcessingException,
     QgsProcessingParameterEnum,
     QgsProcessingParameterFeatureSink,
     QgsProcessingParameterFeatureSource,
     QgsProcessingParameterField,
     QgsProcessingParameterNumber,
     QgsProcessingParameterString,
-    QgsProject,
+    QgsSpatialIndex,
 )
 
 from ..core.math_models import (
@@ -36,6 +35,7 @@ from ..core.math_models import (
     fisher_jenks_breaks,
     minmax_normalize,
 )
+from ..core.qgis_compat import T_DBL, T_INT, T_STR, make_field, resolve_sirgas_utm_crs, safe_float
 
 
 BUSINESS_PRESETS = [
@@ -296,10 +296,26 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
             feedback.reportError("A camada de grade de entrada está vazia.")
             return {}
 
+        tctx = context.transformContext()
+        orig_crs = grid_source.sourceCrs()
+        work_crs = resolve_sirgas_utm_crs(grid_source.sourceExtent(), orig_crs, tctx)
+        to_work_grid = QgsCoordinateTransform(orig_crs, work_crs, tctx) if orig_crs != work_crs else None
+
+        in_field_names = set(grid_source.fields().names())
         demog_vals, inc_vals, pois_vals, comp_vals = [], [], [], []
-        for f in feats:
-            pop = float(f["pop_res"] or 0.0) if "pop_res" in f.fields().names() else 0.0
-            pea = float(f["pea_dia"] or 0.0) if "pea_dia" in f.fields().names() else pop
+        grid_work_geoms = []
+        grid_idx = QgsSpatialIndex()
+        for idx_f, f in enumerate(feats):
+            g_w = QgsGeometry(f.geometry())
+            if to_work_grid is not None:
+                g_w.transform(to_work_grid)
+            grid_work_geoms.append(g_w)
+            f_clone = QgsFeature(idx_f)
+            f_clone.setGeometry(g_w)
+            grid_idx.addFeature(f_clone)
+
+            pop = (safe_float(f["pop_res"]) or 0.0) if "pop_res" in in_field_names else 0.0
+            pea = (safe_float(f["pea_dia"]) or 0.0) if "pea_dia" in in_field_names else pop
             if demog_idx == 0:
                 demog_vals.append(pea)
             elif demog_idx == 1:
@@ -307,9 +323,9 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
             else:
                 demog_vals.append(0.5 * pea + 0.5 * pop)
 
-            inc_vals.append(float(f["renda_media"] or 0.0) if "renda_media" in f.fields().names() else 0.0)
-            pois_vals.append(float(f["pois_cnt"] or 0.0) if "pois_cnt" in f.fields().names() else 0.0)
-            comp_vals.append(float(f["conc_cnt"] or 0.0) if "conc_cnt" in f.fields().names() else 0.0)
+            inc_vals.append((safe_float(f["renda_media"]) or 0.0) if "renda_media" in in_field_names else 0.0)
+            pois_vals.append((safe_float(f["pois_cnt"]) or 0.0) if "pois_cnt" in in_field_names else 0.0)
+            comp_vals.append((safe_float(f["conc_cnt"]) or 0.0) if "conc_cnt" in in_field_names else 0.0)
 
         n_demog = minmax_normalize(demog_vals)
         n_inc = minmax_normalize(inc_vals)
@@ -324,15 +340,21 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
             weights = preset_weights
             method_label = preset_label or "Perfil de Negócio"
         elif weight_idx == 0:  # AHP
-            matrix = json.loads(ahp_raw) if ahp_raw else json.loads(DEFAULT_AHP_JSON)
+            try:
+                matrix = json.loads(ahp_raw) if ahp_raw else json.loads(DEFAULT_AHP_JSON)
+            except (ValueError, TypeError) as exc:
+                raise QgsProcessingException(f"Matriz AHP JSON inválida: {exc}")
             ahp = calculate_ahp_weights(matrix)
             weights = ahp["weights"]
             method_label = f"AHP (CR={ahp['cr']:.3f})"
             feedback.pushInfo(
                 f"AHP calculado: pesos={[round(w*100,1) for w in weights]}% | "
-                f"lambda_max={ahp['lambda_max']} | CR={ahp['cr']} "
-                f"({'CONSISTENTE' if ahp['is_consistent'] else 'ATENÇÃO: CR >= 0.10, revisar matriz!'})"
+                f"lambda_max={ahp['lambda_max']} | CR={ahp['cr']}"
             )
+            if not ahp["is_consistent"]:
+                feedback.pushWarning(
+                    f"Matriz AHP inconsistente (CR={ahp['cr']} >= 0.10) — revise os julgamentos par-a-par."
+                )
         elif weight_idx == 1:  # PCA
             pca = calculate_pca_weights(feat_matrix)
             weights = pca["weights"]
@@ -342,24 +364,23 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
                 f"variância explicada PC1={pca['explained_variance_ratio']*100:.1f}%"
             )
         elif weight_idx == 2 and stores_source is not None and rev_field:  # OLS
-            crs = grid_source.sourceCrs()
             xform = (
-                QgsCoordinateTransform(stores_source.sourceCrs(), crs, QgsProject.instance())
-                if stores_source.sourceCrs() != crs
+                QgsCoordinateTransform(stores_source.sourceCrs(), work_crs, tctx)
+                if stores_source.sourceCrs() != work_crs
                 else None
             )
             store_x, store_y = [], []
             for sf in stores_source.getFeatures():
-                if not sf.hasGeometry() or sf[rev_field] is None:
+                rev_val = safe_float(sf[rev_field])
+                if not sf.hasGeometry() or rev_val is None:
                     continue
                 sg = QgsGeometry(sf.geometry())
                 if xform:
                     sg.transform(xform)
-                # Encontra célula contendo a loja
-                for idx_f, gf in enumerate(feats):
-                    if gf.geometry().intersects(sg):
+                for idx_f in grid_idx.intersects(sg.boundingBox()):
+                    if grid_work_geoms[idx_f].intersects(sg):
                         store_x.append(feat_matrix[idx_f])
-                        store_y.append(float(sf[rev_field]))
+                        store_y.append(rev_val)
                         break
             ols = calculate_ols_weights(store_x, store_y)
             weights = ols["weights"]
@@ -389,13 +410,12 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
         jenks_breaks = fisher_jenks_breaks(scores.tolist(), n_classes=5)
         feedback.pushInfo(f"Quebras Naturais Fisher-Jenks (Score 0-100): {jenks_breaks}")
 
-        # Coordenadas das lojas atuais p/ Áreas Brancas
+        # Coordenadas das lojas atuais em work_crs métrico (SIRGAS 2000 UTM) p/ Áreas Brancas
         store_geoms = []
         if stores_source is not None:
-            crs = grid_source.sourceCrs()
             xform = (
-                QgsCoordinateTransform(stores_source.sourceCrs(), crs, QgsProject.instance())
-                if stores_source.sourceCrs() != crs
+                QgsCoordinateTransform(stores_source.sourceCrs(), work_crs, tctx)
+                if stores_source.sourceCrs() != work_crs
                 else None
             )
             for sf in stores_source.getFeatures():
@@ -408,24 +428,22 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
 
         out_fields = QgsFields(grid_source.fields())
         for name, qtype in [
-            ("score_h3", QVariant.Double),
-            ("classe_jenks", QVariant.Int),
-            ("cluster_id", QVariant.Int),
-            ("cluster_nome", QVariant.String),
-            ("area_branca", QVariant.Int),
-            ("dist_loja_m", QVariant.Double),
-            ("metodo_pesos", QVariant.String),
+            ("score_h3", T_DBL),
+            ("classe_jenks", T_INT),
+            ("cluster_id", T_INT),
+            ("cluster_nome", T_STR),
+            ("area_branca", T_INT),
+            ("dist_loja_m", T_DBL),
+            ("metodo_pesos", T_STR),
         ]:
             if out_fields.indexFromName(name) == -1:
-                out_fields.append(QgsField(name, qtype))
+                out_fields.append(make_field(name, qtype))
 
         sink, dest_id = self.parameterAsSink(
-            parameters, self.OUTPUT, context, out_fields, grid_source.wkbType(), grid_source.sourceCrs()
+            parameters, self.OUTPUT, context, out_fields, grid_source.wkbType(), orig_crs
         )
 
-        # Conversão aproximada de raio caso a camada esteja em graus (EPSG:4326)
-        effective_radius = ws_radius / 111320.0 if grid_source.sourceCrs().isGeographic() else ws_radius
-
+        orig_field_names = grid_source.fields().names()
         total = len(feats)
         for i, feat in enumerate(feats):
             if feedback.isCanceled():
@@ -439,10 +457,9 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
             c_id = int(cluster_ids[i])
             c_name = CLUSTER_NAMES[c_id] if c_id < len(CLUSTER_NAMES) else f"Cluster {c_id + 1}"
 
-            centroid = feat.geometry().centroid()
+            centroid = grid_work_geoms[i].centroid()
             if store_geoms:
-                min_d = min(centroid.distance(sg) for sg in store_geoms)
-                min_d_m = min_d * 111320.0 if grid_source.sourceCrs().isGeographic() else min_d
+                min_d_m = min(centroid.distance(sg) for sg in store_geoms)
             else:
                 min_d_m = 99999.0
 
@@ -450,9 +467,15 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
 
             new_feat = QgsFeature(out_fields)
             new_feat.setGeometry(feat.geometry())
-            attrs = list(feat.attributes())
-            attrs.extend([sc, j_class, c_id + 1, c_name, is_white_space, round(min_d_m, 1), method_label])
-            new_feat.setAttributes(attrs)
+            for col in orig_field_names:
+                new_feat.setAttribute(col, feat[col])
+            new_feat.setAttribute("score_h3", sc)
+            new_feat.setAttribute("classe_jenks", j_class)
+            new_feat.setAttribute("cluster_id", c_id + 1)
+            new_feat.setAttribute("cluster_nome", c_name)
+            new_feat.setAttribute("area_branca", is_white_space)
+            new_feat.setAttribute("dist_loja_m", round(min_d_m, 1))
+            new_feat.setAttribute("metodo_pesos", method_label)
             sink.addFeature(new_feat, QgsFeatureSink.FastInsert)
             feedback.setProgress(int((i + 1) / total * 100))
 

@@ -5,7 +5,6 @@ Registra o Provedor de Processamento e atalhos rápidos no menu Complementos.
 """
 
 import os
-from qgis.PyQt.QtCore import QCoreApplication
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import QAction
 from qgis.core import QgsApplication

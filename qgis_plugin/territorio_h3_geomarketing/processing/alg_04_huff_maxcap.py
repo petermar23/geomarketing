@@ -6,13 +6,13 @@ Huff (1963), Baviera-Puig et al. (2016) e Goodchild (1984)/ReVelle (1986), simul
 Antes vs. Depois da abertura de cada ponto candidato frente a lojas próprias e concorrentes.
 """
 
-from qgis.PyQt.QtCore import QCoreApplication, QVariant
+import numpy as np
+from qgis.PyQt.QtCore import QCoreApplication
 from qgis.core import (
     QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
     QgsFeature,
     QgsFeatureSink,
-    QgsField,
     QgsFields,
     QgsGeometry,
     QgsProcessing,
@@ -21,7 +21,7 @@ from qgis.core import (
     QgsProcessingParameterFeatureSource,
     QgsProcessingParameterField,
     QgsProcessingParameterNumber,
-    QgsProject,
+    QgsSpatialIndex,
     QgsWkbTypes,
 )
 
@@ -31,6 +31,7 @@ from ..core.math_models import (
     maxcap_competitive_capture,
     similarity_scores,
 )
+from ..core.qgis_compat import T_DBL, T_INT, T_STR, make_field, resolve_sirgas_utm_crs, safe_float, safe_int, safe_str
 
 
 class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
@@ -208,43 +209,53 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
         maxcap_r = self.parameterAsDouble(parameters, self.MAXCAP_RADIUS_M, context)
         ticket = self.parameterAsDouble(parameters, self.TICKET_MEDIO, context)
 
+        tctx = context.transformContext()
         orig_crs = grid_src.sourceCrs()
-        work_crs = QgsCoordinateReferenceSystem("EPSG:3857") if orig_crs.isGeographic() else orig_crs
+        work_crs = resolve_sirgas_utm_crs(grid_src.sourceExtent(), orig_crs, tctx)
         wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
 
         def _to_work(src_crs):
-            return QgsCoordinateTransform(src_crs, work_crs, QgsProject.instance()) if src_crs != work_crs else None
+            return QgsCoordinateTransform(src_crs, work_crs, tctx) if src_crs != work_crs else None
 
         x_grid = _to_work(orig_crs)
         x_cand = _to_work(cand_src.sourceCrs())
         x_cand_wgs = (
-            QgsCoordinateTransform(cand_src.sourceCrs(), wgs84, QgsProject.instance())
+            QgsCoordinateTransform(cand_src.sourceCrs(), wgs84, tctx)
             if cand_src.sourceCrs() != wgs84
             else None
         )
 
-        # Extrai células de demanda (centroides em metros)
-        grid_feats = list(grid_src.getFeatures())
+        # Extrai células de demanda (centroides em metros SIRGAS 2000 UTM)
+        grid_feats = [gf for gf in grid_src.getFeatures() if gf.hasGeometry()]
+        if not grid_feats:
+            feedback.reportError("A camada de grade de demanda está vazia ou sem geometrias válidas.")
+            return {}
+
+        grid_field_names = set(grid_src.fields().names())
         demand_coords = []
         demand_weights = []
         grid_work_geoms = []
         grid_attr_vectors = []
-        for gf in grid_feats:
+        grid_idx = QgsSpatialIndex()
+        for gi, gf in enumerate(grid_feats):
             g = QgsGeometry(gf.geometry())
             if x_grid:
                 g.transform(x_grid)
+            f_clone = QgsFeature(gi)
+            f_clone.setGeometry(g)
+            grid_idx.addFeature(f_clone)
+
             c_pt = g.centroid().asPoint()
             demand_coords.append((c_pt.x(), c_pt.y()))
-            demand_weights.append(max(0.0, float(gf[dem_field] or 0.0)))
+            demand_weights.append(max(0.0, safe_float(gf[dem_field]) or 0.0))
             grid_work_geoms.append(g)
-            fnames = gf.fields().names()
             grid_attr_vectors.append(
                 [
-                    float(gf["pea_dia"] or 0.0) if "pea_dia" in fnames else 0.0,
-                    float(gf["pop_res"] or 0.0) if "pop_res" in fnames else 0.0,
-                    float(gf["renda_media"] or 0.0) if "renda_media" in fnames else 0.0,
-                    float(gf["pois_cnt"] or 0.0) if "pois_cnt" in fnames else 0.0,
-                    float(gf["conc_cnt"] or 0.0) if "conc_cnt" in fnames else 0.0,
+                    (safe_float(gf["pea_dia"]) or 0.0) if "pea_dia" in grid_field_names else 0.0,
+                    (safe_float(gf["pop_res"]) or 0.0) if "pop_res" in grid_field_names else 0.0,
+                    (safe_float(gf["renda_media"]) or 0.0) if "renda_media" in grid_field_names else 0.0,
+                    (safe_float(gf["pois_cnt"]) or 0.0) if "pois_cnt" in grid_field_names else 0.0,
+                    (safe_float(gf["conc_cnt"]) or 0.0) if "conc_cnt" in grid_field_names else 0.0,
                 ]
             )
 
@@ -261,7 +272,8 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
                     sg.transform(xf)
                 pt = sg.centroid().asPoint()
                 coords.append((pt.x(), pt.y()))
-                val = float(sf[attr_field]) if (attr_field and sf[attr_field] is not None) else default_attr
+                val_raw = safe_float(sf[attr_field]) if attr_field else None
+                val = val_raw if val_raw is not None else default_attr
                 attrs.append(max(1.0, val))
             return coords, attrs
 
@@ -273,6 +285,8 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
         cand_coords = []
         cand_meta = []
         for idx, cf in enumerate(cand_feats):
+            if not cf.hasGeometry():
+                continue
             g_w = QgsGeometry(cf.geometry())
             if x_cand:
                 g_w.transform(x_cand)
@@ -284,25 +298,18 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
                 g_ll.transform(x_cand_wgs)
             pt_ll = g_ll.centroid().asPoint()
 
-            # Associa célula da grade mais próxima/contendo o candidato
-            best_cell_idx = 0
-            best_d = float("inf")
-            for gi, gg in enumerate(grid_work_geoms):
-                if gg.intersects(g_w):
+            # Associa célula da grade via QgsSpatialIndex (intersects -> fallback nearestNeighbor)
+            best_cell_idx = None
+            for gi in grid_idx.intersects(g_w.boundingBox()):
+                if grid_work_geoms[gi].intersects(g_w):
                     best_cell_idx = gi
                     break
-                d = gg.centroid().distance(g_w)
-                if d < best_d:
-                    best_d = d
-                    best_cell_idx = gi
+            if best_cell_idx is None:
+                nn = grid_idx.nearestNeighbor(pt_w, 1)
+                best_cell_idx = nn[0] if nn else 0
 
             cell_f = grid_feats[best_cell_idx]
-            fnames = cell_f.fields().names()
-            nome = (
-                str(cf[cand_name_field])
-                if (cand_name_field and cf[cand_name_field] is not None)
-                else f"Candidato_{idx + 1}"
-            )
+            nome = safe_str(cf[cand_name_field], f"Candidato_{idx + 1}") if cand_name_field else f"Candidato_{idx + 1}"
             cand_meta.append(
                 {
                     "feat": cf,
@@ -310,13 +317,13 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
                     "lat": round(pt_ll.y(), 6),
                     "lng": round(pt_ll.x(), 6),
                     "cell_idx": best_cell_idx,
-                    "score_h3": float(cell_f["score_h3"] or 0.0) if "score_h3" in fnames else 0.0,
-                    "pea_dia": float(cell_f["pea_dia"] or 0.0) if "pea_dia" in fnames else 0.0,
-                    "pop_res": float(cell_f["pop_res"] or 0.0) if "pop_res" in fnames else 0.0,
-                    "renda_media": float(cell_f["renda_media"] or 0.0) if "renda_media" in fnames else 0.0,
-                    "concorrentes": int(cell_f["conc_cnt"] or 0) if "conc_cnt" in fnames else 0,
-                    "classe_socio": str(cell_f["classe_socio"] or "-") if "classe_socio" in fnames else "-",
-                    "cluster_nome": str(cell_f["cluster_nome"] or "-") if "cluster_nome" in fnames else "-",
+                    "score_h3": (safe_float(cell_f["score_h3"]) or 0.0) if "score_h3" in grid_field_names else 0.0,
+                    "pea_dia": (safe_float(cell_f["pea_dia"]) or 0.0) if "pea_dia" in grid_field_names else 0.0,
+                    "pop_res": (safe_float(cell_f["pop_res"]) or 0.0) if "pop_res" in grid_field_names else 0.0,
+                    "renda_media": (safe_float(cell_f["renda_media"]) or 0.0) if "renda_media" in grid_field_names else 0.0,
+                    "concorrentes": safe_int(cell_f["conc_cnt"], 0) if "conc_cnt" in grid_field_names else 0,
+                    "classe_socio": safe_str(cell_f["classe_socio"], "-") if "classe_socio" in grid_field_names else "-",
+                    "cluster_nome": safe_str(cell_f["cluster_nome"], "-") if "cluster_nome" in grid_field_names else "-",
                 }
             )
 
@@ -353,27 +360,37 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
         # Campos de saída do Ranking de Candidatos
         out_c_fields = QgsFields()
         for fname, ftype in [
-            ("rank", QVariant.Int),
-            ("nome", QVariant.String),
-            ("lat", QVariant.Double),
-            ("lng", QVariant.Double),
-            ("score_h3", QVariant.Double),
-            ("pea_dia", QVariant.Double),
-            ("pop_res", QVariant.Double),
-            ("renda_media", QVariant.Double),
-            ("classe_socio", QVariant.String),
-            ("cluster_nome", QVariant.String),
-            ("concorrentes", QVariant.Int),
-            ("huff_demanda", QVariant.Double),
-            ("huff_share_pct", QVariant.Double),
-            ("ganho_liquido", QVariant.Double),
-            ("canibalizacao_pct", QVariant.Double),
-            ("receita_est_mes", QVariant.Double),
-            ("maxcap_demanda", QVariant.Double),
-            ("similaridade", QVariant.Double),
-            ("street_view_url", QVariant.String),
+            ("rank", T_INT),
+            ("nome", T_STR),
+            ("lat", T_DBL),
+            ("lng", T_DBL),
+            ("score_h3", T_DBL),
+            ("pea_dia", T_DBL),
+            ("pop_res", T_DBL),
+            ("renda_media", T_DBL),
+            ("classe_socio", T_STR),
+            ("cluster_nome", T_STR),
+            ("concorrentes", T_INT),
+            ("huff_demanda", T_DBL),
+            ("huff_share_pct", T_DBL),
+            ("ganho_liquido", T_DBL),
+            ("canibalizacao_pct", T_DBL),
+            ("receita_est_mes", T_DBL),
+            ("maxcap_demanda", T_DBL),
+            ("similaridade", T_DBL),
+            ("street_view_url", T_STR),
         ]:
-            out_c_fields.append(QgsField(fname, ftype))
+            out_c_fields.append(make_field(fname, ftype))
+
+        # Pré-calcula cenário base Huff (own_before) uma única vez fora do loop (4 GB RAM / desempenho)
+        base_coords = own_coords + comp_coords
+        base_attrs = own_attrs + comp_attrs
+        if base_coords and own_coords:
+            dem_w_arr = np.asarray(demand_weights, dtype=np.float64)
+            probs_before = huff_probabilities(demand_coords, base_coords, base_attrs, beta=beta)
+            precomputed_own_before = float(np.sum(probs_before[:, : len(own_coords)] * dem_w_arr[:, None]))
+        else:
+            precomputed_own_before = 0.0
 
         evaluated = []
         for idx, meta in enumerate(cand_meta):
@@ -389,6 +406,7 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
                 candidate_coord=cand_coords[idx],
                 candidate_attr=cand_attr,
                 beta=beta,
+                precomputed_own_before=precomputed_own_before,
             )
             evaluated.append(
                 {
@@ -441,16 +459,17 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
         # Superfície de Probabilidade de Huff para o candidato vencedor (#1)
         surf_fields = QgsFields(grid_src.fields())
         for fn, ft in [
-            ("huff_prob_pct", QVariant.Double),
-            ("huff_clientes_est", QVariant.Double),
-            ("candidato_ref", QVariant.String),
+            ("huff_prob_pct", T_DBL),
+            ("huff_clientes_est", T_DBL),
+            ("candidato_ref", T_STR),
         ]:
             if surf_fields.indexFromName(fn) == -1:
-                surf_fields.append(QgsField(fn, ft))
+                surf_fields.append(make_field(fn, ft))
 
         sink_surf, dest_surf = self.parameterAsSink(
             parameters, self.OUTPUT_HUFF_SURFACE, context, surf_fields, grid_src.wkbType(), orig_crs
         )
+        orig_grid_cols = grid_src.fields().names()
         if evaluated:
             winner = evaluated[0]
             sup_coords = own_coords + comp_coords + [winner["coord_work"]]
@@ -462,9 +481,11 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
                 est_c = round(float(w_col[gi]) * demand_weights[gi], 2)
                 sf_out = QgsFeature(surf_fields)
                 sf_out.setGeometry(gf.geometry())
-                attrs = list(gf.attributes())
-                attrs.extend([p_pct, est_c, winner["nome"]])
-                sf_out.setAttributes(attrs)
+                for col in orig_grid_cols:
+                    sf_out.setAttribute(col, gf[col])
+                sf_out.setAttribute("huff_prob_pct", p_pct)
+                sf_out.setAttribute("huff_clientes_est", est_c)
+                sf_out.setAttribute("candidato_ref", winner["nome"])
                 sink_surf.addFeature(sf_out, QgsFeatureSink.FastInsert)
 
             feedback.pushInfo(

@@ -6,13 +6,13 @@ se disponível ou fallback automático via native:creategrid em CRS métrico), a
 setores censitários IBGE 2022, POIs (CNEFE/OSM) e concorrentes.
 """
 
-from qgis.PyQt.QtCore import QCoreApplication, QVariant
+from qgis.PyQt.QtCore import QCoreApplication
 from qgis.core import (
     QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
     QgsFeature,
+    QgsFeatureRequest,
     QgsFeatureSink,
-    QgsField,
     QgsFields,
     QgsGeometry,
     QgsPointXY,
@@ -23,13 +23,13 @@ from qgis.core import (
     QgsProcessingParameterFeatureSource,
     QgsProcessingParameterField,
     QgsProcessingParameterNumber,
-    QgsProject,
     QgsSpatialIndex,
     QgsWkbTypes,
 )
 import processing
 
 from ..core.math_models import classify_abep, classify_fgv, compute_pea_dia, compute_target_alignment_pct
+from ..core.qgis_compat import T_DBL, T_INT, T_STR, make_field, resolve_sirgas_utm_crs, safe_float
 
 
 # Diâmetro aproximado em metros equivalente às resoluções H3 8, 9 e 10
@@ -56,6 +56,9 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
     SOCIO_CRITERION = "SOCIO_CRITERION"
     TARGET_MIN_INCOME = "TARGET_MIN_INCOME"
     TARGET_MAX_INCOME = "TARGET_MAX_INCOME"
+    TAXA_CRESC_POP_ANUAL = "TAXA_CRESC_POP_ANUAL"
+    ANOS_POS_2022 = "ANOS_POS_2022"
+    FATOR_IPCA_RENDA = "FATOR_IPCA_RENDA"
     OUTPUT = "OUTPUT"
 
     def tr(self, text):
@@ -110,9 +113,10 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
         self.addParameter(
             QgsProcessingParameterField(
                 self.FIELD_INCOME,
-                self.tr("Campo de Renda Média Domiciliar Mensal R$ (IBGE)"),
+                self.tr("Campo de Renda Média Domiciliar Mensal R$ (IBGE, opcional)"),
                 parentLayerParameterName=self.INPUT_CENSUS,
                 type=QgsProcessingParameterField.Numeric,
+                optional=True,
             )
         )
         self.addParameter(
@@ -166,6 +170,39 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
             )
         )
         self.addParameter(
+            QgsProcessingParameterNumber(
+                self.TAXA_CRESC_POP_ANUAL,
+                self.tr("Taxa de Crescimento Populacional Anual pós-2022 (% a.a., opcional)"),
+                type=QgsProcessingParameterNumber.Double,
+                defaultValue=0.0,
+                minValue=-10.0,
+                maxValue=20.0,
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.ANOS_POS_2022,
+                self.tr("Anos decorridos desde o Censo 2022 (p/ projeção populacional)"),
+                type=QgsProcessingParameterNumber.Integer,
+                defaultValue=0,
+                minValue=0,
+                maxValue=20,
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.FATOR_IPCA_RENDA,
+                self.tr("Fator Acumulado IPCA sobre Renda pós-2022 (1,0 = sem ajuste)"),
+                type=QgsProcessingParameterNumber.Double,
+                defaultValue=1.0,
+                minValue=0.5,
+                maxValue=5.0,
+                optional=True,
+            )
+        )
+        self.addParameter(
             QgsProcessingParameterFeatureSink(
                 self.OUTPUT,
                 self.tr("Grade Hexagonal — Geodemanda & Geocompetição"),
@@ -173,79 +210,93 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
             )
         )
 
-    def _build_hex_geometries(self, study_source, res_idx, context, feedback):
-        """Gera hexágonos usando h3 (se instalado) ou fallback nativo QGIS (native:creategrid)."""
+    def _build_hex_geometries(self, study_source, res_idx, work_crs, context, feedback):
+        """Gera hexágonos em work_crs métrico (SIRGAS 2000 UTM dinâmico) usando h3 ou fallback nativo QGIS."""
         _, h3_res, hex_spacing_m = H3_RES_OPTIONS[res_idx]
-        crs = study_source.sourceCrs()
-        study_geoms = [f.geometry() for f in study_source.getFeatures() if f.hasGeometry()]
-        union_geom = QgsGeometry.unaryUnion(study_geoms)
+        tctx = context.transformContext()
+        orig_crs = study_source.sourceCrs()
+        to_work = QgsCoordinateTransform(orig_crs, work_crs, tctx) if orig_crs != work_crs else None
+
+        study_geoms_work = []
+        for f in study_source.getFeatures():
+            if not f.hasGeometry():
+                continue
+            g = QgsGeometry(f.geometry())
+            if to_work is not None:
+                g.transform(to_work)
+            g = g.makeValid()
+            if not g.isEmpty():
+                study_geoms_work.append(g)
+
+        if not study_geoms_work:
+            return []
+
+        union_geom_work = QgsGeometry.unaryUnion(study_geoms_work).makeValid()
+        if union_geom_work.isEmpty():
+            return []
 
         # Tenta usar biblioteca Uber H3 se instalada no Python do QGIS
         try:
             import h3  # type: ignore
-
-            wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
-            to_wgs = QgsCoordinateTransform(crs, wgs84, QgsProject.instance())
-            from_wgs = QgsCoordinateTransform(wgs84, crs, QgsProject.instance())
-
-            wgs_geom = QgsGeometry(union_geom)
-            if crs != wgs84:
-                wgs_geom.transform(to_wgs)
-
-            polys = wgs_geom.asMultiPolygon() if wgs_geom.isMultipart() else [wgs_geom.asPolygon()]
-            h3_cells = set()
-            for poly in polys:
-                if not poly or not poly[0]:
-                    continue
-                outer = [(pt.y(), pt.x()) for pt in poly[0]]
-                if hasattr(h3, "LatLngPoly") and hasattr(h3, "polygon_to_cells"):
-                    h3_cells.update(h3.polygon_to_cells(h3.LatLngPoly(outer), h3_res))
-                elif hasattr(h3, "polyfill"):
-                    geojson_poly = {"type": "Polygon", "coordinates": [[(pt.x(), pt.y()) for pt in poly[0]]]}
-                    h3_cells.update(h3.polyfill(geojson_poly, h3_res, geo_json_conformant=True))
-
-            if h3_cells:
-                feedback.pushInfo(f"Biblioteca Uber H3 ativa: {len(h3_cells)} células geradas (Res {h3_res}).")
-                results = []
-                for idx_h3 in sorted(h3_cells):
-                    if hasattr(h3, "cell_to_boundary"):
-                        boundary = h3.cell_to_boundary(idx_h3)
-                        ring = [QgsPointXY(lng, lat) for lat, lng in boundary]
-                    else:
-                        boundary = h3.h3_to_geo_boundary(idx_h3, geo_json=True)
-                        ring = [QgsPointXY(lng, lat) for lng, lat in boundary]
-                    ring.append(ring[0])
-                    geom = QgsGeometry.fromPolygonXY([ring])
-                    if crs != wgs84:
-                        geom.transform(from_wgs)
-                    results.append((str(idx_h3), geom))
-                return results
-        except Exception:
+        except ImportError:
+            h3 = None
             feedback.pushInfo(
                 "Pacote Python 'h3' não detectado no OSGeo4W. Acionando fallback nativo "
-                f"QGIS (grade hexagonal métrica ~{int(hex_spacing_m)} m)."
+                f"QGIS (grade hexagonal métrica ~{int(hex_spacing_m)} m em {work_crs.authid()})."
             )
 
-        # Fallback robusto: native:creategrid (TYPE=4 Hexágonos) + clip pela área de estudo
-        work_crs = crs
-        if crs.isGeographic():
-            # Projeta temporariamente para Pseudo-Mercator métrico caso a entrada esteja em graus
-            work_crs = QgsCoordinateReferenceSystem("EPSG:3857")
-            reproj_study = processing.run(
-                "native:reprojectlayer",
-                {"INPUT": study_source.materialize(self._all_request()), "TARGET_CRS": work_crs, "OUTPUT": "memory:"},
-                context=context,
-                feedback=feedback,
-            )["OUTPUT"]
-            extent_str = reproj_study.extent()
-        else:
-            extent_str = study_source.sourceExtent()
+        if h3 is not None:
+            try:
+                wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+                to_wgs = QgsCoordinateTransform(work_crs, wgs84, tctx)
+                from_wgs = QgsCoordinateTransform(wgs84, work_crs, tctx)
 
+                wgs_geom = QgsGeometry(union_geom_work)
+                wgs_geom.transform(to_wgs)
+
+                polys = wgs_geom.asMultiPolygon() if wgs_geom.isMultipart() else [wgs_geom.asPolygon()]
+                h3_cells = set()
+                for poly in polys:
+                    if not poly or not poly[0]:
+                        continue
+                    outer = [(pt.y(), pt.x()) for pt in poly[0]]
+                    if hasattr(h3, "LatLngPoly") and hasattr(h3, "polygon_to_cells"):
+                        h3_cells.update(h3.polygon_to_cells(h3.LatLngPoly(outer), h3_res))
+                    elif hasattr(h3, "polyfill"):
+                        geojson_poly = {"type": "Polygon", "coordinates": [[(pt.x(), pt.y()) for pt in poly[0]]]}
+                        h3_cells.update(h3.polyfill(geojson_poly, h3_res, geo_json_conformant=True))
+
+                if h3_cells:
+                    feedback.pushInfo(
+                        f"Biblioteca Uber H3 ativa: {len(h3_cells)} células geradas (Res {h3_res}, métricas em {work_crs.authid()})."
+                    )
+                    results = []
+                    for idx_h3 in sorted(h3_cells):
+                        if hasattr(h3, "cell_to_boundary"):
+                            boundary = h3.cell_to_boundary(idx_h3)
+                            ring = [QgsPointXY(lng, lat) for lat, lng in boundary]
+                        else:
+                            boundary = h3.h3_to_geo_boundary(idx_h3, geo_json=True)
+                            ring = [QgsPointXY(lng, lat) for lng, lat in boundary]
+                        ring.append(ring[0])
+                        geom = QgsGeometry.fromPolygonXY([ring])
+                        geom.transform(from_wgs)
+                        results.append((str(idx_h3), geom))
+                    return results
+            except Exception as exc:
+                feedback.pushWarning(
+                    f"Falha ao gerar grade via biblioteca 'h3' ({exc}). Acionando fallback nativo QGIS em {work_crs.authid()}."
+                )
+
+        # Fallback robusto em SIRGAS 2000 UTM dinâmico (nunca Pseudo-Mercator)
+        # Expande a extensão em 1 célula para garantir 100% de cobertura nas bordas do polígono
+        extent_work = union_geom_work.boundingBox()
+        extent_work.grow(hex_spacing_m)
         grid_res = processing.run(
             "native:creategrid",
             {
                 "TYPE": 4,  # Hexágono
-                "EXTENT": extent_str,
+                "EXTENT": extent_work,
                 "HSPACING": hex_spacing_m,
                 "VSPACING": hex_spacing_m,
                 "HOVERLAY": 0,
@@ -257,26 +308,12 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
             feedback=feedback,
         )["OUTPUT"]
 
-        if work_crs != crs:
-            grid_res = processing.run(
-                "native:reprojectlayer",
-                {"INPUT": grid_res, "TARGET_CRS": crs, "OUTPUT": "memory:"},
-                context=context,
-                feedback=feedback,
-            )["OUTPUT"]
-
         results = []
         for idx, feat in enumerate(grid_res.getFeatures(), start=1):
             geom = feat.geometry()
-            if geom.intersects(union_geom):
+            if geom.intersects(union_geom_work):
                 results.append((f"HEX_{h3_res}_{idx:05d}", geom))
         return results
-
-    @staticmethod
-    def _all_request():
-        from qgis.core import QgsFeatureRequest
-
-        return QgsFeatureRequest()
 
     def processAlgorithm(self, parameters, context, feedback):
         study_source = self.parameterAsSource(parameters, self.INPUT_STUDY_AREA, context)
@@ -289,49 +326,85 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
         criterion_idx = self.parameterAsEnum(parameters, self.SOCIO_CRITERION, context)
         min_inc = self.parameterAsDouble(parameters, self.TARGET_MIN_INCOME, context)
         max_inc = self.parameterAsDouble(parameters, self.TARGET_MAX_INCOME, context)
+        taxa_cresc = self.parameterAsDouble(parameters, self.TAXA_CRESC_POP_ANUAL, context)
+        anos_pos = self.parameterAsInt(parameters, self.ANOS_POS_2022, context)
+        fator_ipca = self.parameterAsDouble(parameters, self.FATOR_IPCA_RENDA, context)
 
-        crs = study_source.sourceCrs()
+        pop_fator = (1.0 + (taxa_cresc / 100.0)) ** max(0, anos_pos)
+        renda_fator = fator_ipca if fator_ipca > 0 else 1.0
+
+        tctx = context.transformContext()
+        orig_crs = study_source.sourceCrs()
+        work_crs = resolve_sirgas_utm_crs(study_source.sourceExtent(), orig_crs, tctx)
+        to_orig = QgsCoordinateTransform(work_crs, orig_crs, tctx) if work_crs != orig_crs else None
         criterion_code = "ABEP" if criterion_idx == 0 else "FGV_2024"
 
-        hex_cells = self._build_hex_geometries(study_source, res_idx, context, feedback)
+        feedback.pushInfo(f"CRS métrico dinâmico selecionado: {work_crs.authid()} (saída em {orig_crs.authid()}).")
+
+        hex_cells = self._build_hex_geometries(study_source, res_idx, work_crs, context, feedback)
         if not hex_cells:
             feedback.reportError("Nenhuma célula hexagonal foi gerada sobre a área de estudo.")
             return {}
 
-        # Indexa setores censitários (transformando CRS se necessário)
+        # Calcula bounding box da grade em work_crs para pré-filtrar entradas estaduais (4 GB RAM)
+        study_bbox_work = hex_cells[0][1].boundingBox()
+        for _, hg in hex_cells[1:]:
+            study_bbox_work.combineExtentWith(hg.boundingBox())
+
+        def _request_for_source(src):
+            req = QgsFeatureRequest()
+            src_crs = src.sourceCrs()
+            if src_crs != work_crs:
+                xform = QgsCoordinateTransform(work_crs, src_crs, tctx)
+                bbox_src = xform.transformBoundingBox(study_bbox_work)
+            else:
+                bbox_src = study_bbox_work
+            req.setFilterRect(bbox_src)
+            return req
+
+        # Indexa setores censitários em work_crs métrico (preservando NULL/sigilo IBGE sem imputar 0.0)
         census_feats = {}
         census_idx = QgsSpatialIndex()
-        to_study_census = (
-            QgsCoordinateTransform(census_source.sourceCrs(), crs, QgsProject.instance())
-            if census_source.sourceCrs() != crs
+        to_work_census = (
+            QgsCoordinateTransform(census_source.sourceCrs(), work_crs, tctx)
+            if census_source.sourceCrs() != work_crs
             else None
         )
-        for feat in census_source.getFeatures():
+        census_field_names = set(census_source.fields().names())
+        has_income_field = bool(income_field and income_field in census_field_names)
+        if not has_income_field:
+            feedback.pushWarning(
+                "Campo de renda não informado — renda_media e classes ABEP/FGV serão mantidas como NULL/'SD' (sem imputação)."
+            )
+
+        for feat in census_source.getFeatures(_request_for_source(census_source)):
             if not feat.hasGeometry():
                 continue
             g = QgsGeometry(feat.geometry())
-            if to_study_census:
-                g.transform(to_study_census)
+            if to_work_census:
+                g.transform(to_work_census)
             area = max(g.area(), 1e-9)
-            pop_val = float(feat[pop_field] or 0.0)
-            inc_val = float(feat[income_field] or 0.0)
+            pop_raw = safe_float(feat[pop_field])
+            pop_val = (pop_raw * pop_fator) if pop_raw is not None else 0.0
+            inc_raw = safe_float(feat[income_field]) if has_income_field else None
+            inc_val = (inc_raw * renda_fator) if (inc_raw is not None and inc_raw > 0) else None
             f_clone = QgsFeature(feat.id())
             f_clone.setGeometry(g)
             census_idx.addFeature(f_clone)
             census_feats[feat.id()] = (g, area, pop_val, inc_val)
 
-        # Indexa POIs e Concorrentes
+        # Indexa POIs e Concorrentes com pré-filtro bbox (4 GB RAM)
         def _index_points(src):
             if src is None:
                 return None, {}
             idx = QgsSpatialIndex()
             pts = {}
             xform = (
-                QgsCoordinateTransform(src.sourceCrs(), crs, QgsProject.instance())
-                if src.sourceCrs() != crs
+                QgsCoordinateTransform(src.sourceCrs(), work_crs, tctx)
+                if src.sourceCrs() != work_crs
                 else None
             )
-            for feat in src.getFeatures():
+            for feat in src.getFeatures(_request_for_source(src)):
                 if not feat.hasGeometry():
                     continue
                 g = QgsGeometry(feat.geometry())
@@ -347,22 +420,22 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
         comp_idx, comp_geoms = _index_points(comp_source)
 
         fields = QgsFields()
-        fields.append(QgsField("h3_id", QVariant.String))
-        fields.append(QgsField("pop_res", QVariant.Double))
-        fields.append(QgsField("pea_dia", QVariant.Double))
-        fields.append(QgsField("renda_media", QVariant.Double))
-        fields.append(QgsField("pois_cnt", QVariant.Int))
-        fields.append(QgsField("conc_cnt", QVariant.Int))
-        fields.append(QgsField("classe_abep", QVariant.String))
-        fields.append(QgsField("classe_fgv", QVariant.String))
-        fields.append(QgsField("criterio_ativo", QVariant.String))
-        fields.append(QgsField("classe_socio", QVariant.String))
-        fields.append(QgsField("aderencia_pct", QVariant.Double))
-        fields.append(QgsField("pub_alvo_est", QVariant.Double))
-        fields.append(QgsField("alerta_armadilha1", QVariant.String))
+        fields.append(make_field("h3_id", T_STR))
+        fields.append(make_field("pop_res", T_DBL))
+        fields.append(make_field("pea_dia", T_DBL))
+        fields.append(make_field("renda_media", T_DBL))
+        fields.append(make_field("pois_cnt", T_INT))
+        fields.append(make_field("conc_cnt", T_INT))
+        fields.append(make_field("classe_abep", T_STR))
+        fields.append(make_field("classe_fgv", T_STR))
+        fields.append(make_field("criterio_ativo", T_STR))
+        fields.append(make_field("classe_socio", T_STR))
+        fields.append(make_field("aderencia_pct", T_DBL))
+        fields.append(make_field("pub_alvo_est", T_DBL))
+        fields.append(make_field("alerta_armadilha1", T_STR))
 
         sink, dest_id = self.parameterAsSink(
-            parameters, self.OUTPUT, context, fields, QgsWkbTypes.Polygon, crs
+            parameters, self.OUTPUT, context, fields, QgsWkbTypes.Polygon, orig_crs
         )
 
         total = len(hex_cells)
@@ -386,11 +459,13 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
                 frac = min(1.0, inter_area / c_area)
                 contrib_pop = c_pop * frac
                 pop_sum += contrib_pop
-                weight = contrib_pop if contrib_pop > 0 else inter_area
-                weighted_inc_num += c_inc * weight
-                weighted_inc_den += weight
+                # Preserva sigilo IBGE: só pondera renda quando o setor possui renda válida (> 0)
+                if c_inc is not None and c_inc > 0:
+                    weight = contrib_pop if contrib_pop > 0 else inter_area
+                    weighted_inc_num += c_inc * weight
+                    weighted_inc_den += weight
 
-            avg_income = (weighted_inc_num / weighted_inc_den) if weighted_inc_den > 0 else 0.0
+            avg_income = (weighted_inc_num / weighted_inc_den) if weighted_inc_den > 0 else None
 
             pois_cnt = 0
             if pois_idx is not None:
@@ -405,10 +480,19 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
                         conc_cnt += 1
 
             pea_dia = compute_pea_dia(pop_sum, pois_cnt)
-            cl_abep = classify_abep(avg_income)
-            cl_fgv = classify_fgv(avg_income)
-            cl_active = cl_abep if criterion_idx == 0 else cl_fgv
-            align_pct = compute_target_alignment_pct(avg_income, min_inc, max_inc)
+            if avg_income is not None:
+                cl_abep = classify_abep(avg_income)
+                cl_fgv = classify_fgv(avg_income)
+                cl_active = cl_abep if criterion_idx == 0 else cl_fgv
+                align_pct = compute_target_alignment_pct(avg_income, min_inc, max_inc)
+                renda_out = round(avg_income, 2)
+            else:
+                cl_abep = "SD"
+                cl_fgv = "SD"
+                cl_active = "SD"
+                align_pct = 0.0
+                renda_out = None
+
             target_est = round(max(pop_sum, pea_dia) * (align_pct / 100.0), 1)
             trap1 = (
                 "ALERTA: Alta densidade com baixa aderencia a classe-alvo"
@@ -416,14 +500,18 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
                 else "OK"
             )
 
+            out_geom = QgsGeometry(hex_geom)
+            if to_orig is not None:
+                out_geom.transform(to_orig)
+
             out_feat = QgsFeature(fields)
-            out_feat.setGeometry(hex_geom)
+            out_feat.setGeometry(out_geom)
             out_feat.setAttributes(
                 [
                     cell_id,
                     round(pop_sum, 1),
                     pea_dia,
-                    round(avg_income, 2),
+                    renda_out,
                     pois_cnt,
                     conc_cnt,
                     cl_abep,
@@ -439,6 +527,6 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
             feedback.setProgress(int((i + 1) / total * 100))
 
         feedback.pushInfo(
-            f"Grade concluída ({total} células) sob critério único {criterion_code}."
+            f"Grade concluída ({total} células) sob critério único {criterion_code} (CRS métrico: {work_crs.authid()})."
         )
         return {self.OUTPUT: dest_id}

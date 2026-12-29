@@ -363,6 +363,7 @@ def evaluate_huff_candidate_impact(
     candidate_coord: Tuple[float, float],
     candidate_attr: float,
     beta: float = 2.0,
+    precomputed_own_before: float = None,
 ) -> Dict[str, float]:
     """
     Simula cenário Antes vs. Depois da entrada de um ponto candidato no Modelo de Huff,
@@ -388,7 +389,9 @@ def evaluate_huff_candidate_impact(
     base_coords = list(existing_own_coords) + list(competitor_coords)
     base_attr = list(existing_own_attr) + list(competitor_attr)
 
-    if base_coords:
+    if precomputed_own_before is not None:
+        own_before = float(precomputed_own_before)
+    elif base_coords:
         probs_before = huff_probabilities(demand_coords, base_coords, base_attr, beta=beta)
         own_before = float(np.sum(probs_before[:, :n_own] * dem_w[:, None])) if n_own > 0 else 0.0
     else:

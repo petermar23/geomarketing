@@ -18,9 +18,9 @@ from qgis.core import (
     QgsProcessingParameterFileDestination,
     QgsProcessingParameterNumber,
     QgsProcessingParameterString,
-    QgsProject,
 )
 
+from ..core.qgis_compat import safe_float, safe_int, safe_str, write_text_with_lock_fallback
 from ..core.report_builder import build_executive_html_report
 
 
@@ -141,38 +141,49 @@ class RelatorioExecutivoAlgorithm(QgsProcessingAlgorithm):
 
         wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
         to_wgs = (
-            QgsCoordinateTransform(src.sourceCrs(), wgs84, QgsProject.instance())
+            QgsCoordinateTransform(src.sourceCrs(), wgs84, context.transformContext())
             if src.sourceCrs() != wgs84
             else None
         )
 
-        fnames = src.fields().names()
+        fnames = set(src.fields().names())
         rows = []
         for idx, feat in enumerate(src.getFeatures(), start=1):
+            if not feat.hasGeometry():
+                continue
             g = QgsGeometry(feat.geometry())
             if to_wgs:
                 g.transform(to_wgs)
             pt = g.centroid().asPoint()
 
-            def _get(col, default):
-                return feat[col] if (col in fnames and feat[col] is not None) else default
+            def _num(col, default=0.0):
+                if col not in fnames:
+                    return default
+                val = safe_float(feat[col])
+                return val if val is not None else default
 
+            def _txt(col, default=""):
+                return safe_str(feat[col], default) if col in fnames else default
+
+            huff_dem = _num("huff_demanda", 0.0)
             rows.append(
                 {
-                    "nome": _get("nome", f"Candidato #{idx}"),
-                    "lat": float(_get("lat", pt.y())),
-                    "lng": float(_get("lng", pt.x())),
-                    "score_h3": float(_get("score_h3", 0.0)),
-                    "pea_dia": float(_get("pea_dia", 0.0)),
-                    "pop_res": float(_get("pop_res", 0.0)),
-                    "renda_media": float(_get("renda_media", 0.0)),
-                    "classe_socio": str(_get("classe_socio", "-")),
-                    "cluster_nome": str(_get("cluster_nome", "Territorial")),
-                    "concorrentes": int(_get("concorrentes", 0)),
-                    "huff_demanda": float(_get("huff_demanda", 0.0)),
-                    "huff_share_pct": float(_get("huff_share_pct", 0.0)),
-                    "canibalizacao_pct": float(_get("canibalizacao_pct", 0.0)),
-                    "similaridade": float(_get("similaridade", 0.0)),
+                    "rank": safe_int(feat["rank"], 0) if "rank" in fnames else 0,
+                    "nome": _txt("nome", f"Candidato #{idx}"),
+                    "lat": _num("lat", pt.y()),
+                    "lng": _num("lng", pt.x()),
+                    "score_h3": _num("score_h3", 0.0),
+                    "pea_dia": _num("pea_dia", 0.0),
+                    "pop_res": _num("pop_res", 0.0),
+                    "renda_media": _num("renda_media", 0.0),
+                    "classe_socio": _txt("classe_socio", "-"),
+                    "cluster_nome": _txt("cluster_nome", "Territorial"),
+                    "concorrentes": safe_int(feat["concorrentes"], 0) if "concorrentes" in fnames else 0,
+                    "huff_demanda": huff_dem,
+                    "huff_share_pct": _num("huff_share_pct", 0.0),
+                    "ganho_liquido": _num("ganho_liquido", huff_dem),
+                    "canibalizacao_pct": _num("canibalizacao_pct", 0.0),
+                    "similaridade": _num("similaridade", 0.0),
                 }
             )
 
@@ -187,8 +198,10 @@ class RelatorioExecutivoAlgorithm(QgsProcessingAlgorithm):
             candidates=rows,
         )
 
-        with open(output_html, "w", encoding="utf-8") as fp:
-            fp.write(html_doc)
-
-        feedback.pushInfo(f"Relatório Executivo gerado com {len(rows)} ponto(s) em: {output_html}")
-        return {self.OUTPUT_HTML: output_html}
+        final_path = write_text_with_lock_fallback(output_html, html_doc, overwrite=True)
+        if str(final_path) != str(output_html):
+            feedback.pushWarning(
+                f"Arquivo destino estava bloqueado; relatório salvo em fallback: {final_path}"
+            )
+        feedback.pushInfo(f"Relatório Executivo gerado com {len(rows)} ponto(s) em: {final_path}")
+        return {self.OUTPUT_HTML: str(final_path)}

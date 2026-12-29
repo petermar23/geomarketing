@@ -7,13 +7,12 @@ para pontos candidatos e lojas existentes, via Isocota (buffer métrico) ou Rede
 e calcula a matriz de sobreposição territorial (%) entre pontos.
 """
 
-from qgis.PyQt.QtCore import QCoreApplication, QVariant
+from qgis.PyQt.QtCore import QCoreApplication
 from qgis.core import (
-    QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
     QgsFeature,
+    QgsFeatureRequest,
     QgsFeatureSink,
-    QgsField,
     QgsFields,
     QgsGeometry,
     QgsProcessing,
@@ -23,10 +22,11 @@ from qgis.core import (
     QgsProcessingParameterFeatureSource,
     QgsProcessingParameterField,
     QgsProcessingParameterNumber,
-    QgsProject,
     QgsWkbTypes,
 )
 import processing
+
+from ..core.qgis_compat import T_DBL, T_STR, make_field, resolve_sirgas_utm_crs, safe_str
 
 
 MODE_OPTIONS = [
@@ -174,10 +174,11 @@ class AreasInfluenciaAlgorithm(QgsProcessingAlgorithm):
         primary_val = self.parameterAsDouble(parameters, self.PRIMARY_VALUE, context)
         speed_kmh = self.parameterAsDouble(parameters, self.SPEED_KMH, context)
 
+        tctx = context.transformContext()
         orig_crs = pts_source.sourceCrs()
-        work_crs = QgsCoordinateReferenceSystem("EPSG:3857") if orig_crs.isGeographic() else orig_crs
-        to_work = QgsCoordinateTransform(orig_crs, work_crs, QgsProject.instance()) if orig_crs != work_crs else None
-        to_orig = QgsCoordinateTransform(work_crs, orig_crs, QgsProject.instance()) if orig_crs != work_crs else None
+        work_crs = resolve_sirgas_utm_crs(pts_source.sourceExtent(), orig_crs, tctx)
+        to_work = QgsCoordinateTransform(orig_crs, work_crs, tctx) if orig_crs != work_crs else None
+        to_orig = QgsCoordinateTransform(work_crs, orig_crs, tctx) if orig_crs != work_crs else None
 
         # Converte parâmetro de alcance para metros
         if mode_idx == 2:  # Isócrona (minutos -> metros)
@@ -196,42 +197,67 @@ class AreasInfluenciaAlgorithm(QgsProcessingAlgorithm):
                 "Rede viária OSM não informada — utilizando fallback métrico (Isocota)."
             )
 
+        pts = list(pts_source.getFeatures())
         net_layer_work = None
         if use_network:
-            net_layer_raw = self.parameterAsVectorLayer(parameters, self.INPUT_NETWORK, context)
-            if net_layer_raw.crs() != work_crs:
+            # Pré-filtra malha viária pelo bbox expandido dos pontos (respeita 4 GB RAM)
+            max_reach_m = primary_m * RING_SPECS[-1][2] * 1.25
+            pts_bbox_work = None
+            for feat in pts:
+                if not feat.hasGeometry():
+                    continue
+                gw = QgsGeometry(feat.geometry())
+                if to_work is not None:
+                    gw.transform(to_work)
+                if pts_bbox_work is None:
+                    pts_bbox_work = gw.boundingBox()
+                else:
+                    pts_bbox_work.combineExtentWith(gw.boundingBox())
+
+            req = QgsFeatureRequest()
+            if pts_bbox_work is not None:
+                pts_bbox_work.grow(max_reach_m)
+                net_crs = net_source.sourceCrs()
+                bbox_net = (
+                    QgsCoordinateTransform(work_crs, net_crs, tctx).transformBoundingBox(pts_bbox_work)
+                    if net_crs != work_crs
+                    else pts_bbox_work
+                )
+                req.setFilterRect(bbox_net)
+
+            net_layer_sub = net_source.materialize(req)
+            if net_layer_sub.crs() != work_crs:
                 net_layer_work = processing.run(
                     "native:reprojectlayer",
-                    {"INPUT": net_layer_raw, "TARGET_CRS": work_crs, "OUTPUT": "memory:"},
+                    {"INPUT": net_layer_sub, "TARGET_CRS": work_crs, "OUTPUT": "memory:"},
                     context=context,
                     feedback=feedback,
                 )["OUTPUT"]
             else:
-                net_layer_work = net_layer_raw
+                net_layer_work = net_layer_sub
 
         ring_fields = QgsFields()
-        ring_fields.append(QgsField("ponto_nome", QVariant.String))
-        ring_fields.append(QgsField("anel", QVariant.String))
-        ring_fields.append(QgsField("peso_demanda", QVariant.Double))
-        ring_fields.append(QgsField("alcance_m", QVariant.Double))
-        ring_fields.append(QgsField("modo", QVariant.String))
-        ring_fields.append(QgsField("area_km2", QVariant.Double))
+        ring_fields.append(make_field("ponto_nome", T_STR))
+        ring_fields.append(make_field("anel", T_STR))
+        ring_fields.append(make_field("peso_demanda", T_DBL))
+        ring_fields.append(make_field("alcance_m", T_DBL))
+        ring_fields.append(make_field("modo", T_STR))
+        ring_fields.append(make_field("area_km2", T_DBL))
 
         overlap_fields = QgsFields()
-        overlap_fields.append(QgsField("ponto_a", QVariant.String))
-        overlap_fields.append(QgsField("ponto_b", QVariant.String))
-        overlap_fields.append(QgsField("area_sobrep_km2", QVariant.Double))
-        overlap_fields.append(QgsField("sobreposicao_pct", QVariant.Double))
-        overlap_fields.append(QgsField("risco_canib", QVariant.String))
+        overlap_fields.append(make_field("ponto_a", T_STR))
+        overlap_fields.append(make_field("ponto_b", T_STR))
+        overlap_fields.append(make_field("area_sobrep_km2", T_DBL))
+        overlap_fields.append(make_field("sobreposicao_pct", T_DBL))
+        overlap_fields.append(make_field("risco_canib", T_STR))
 
         sink_rings, dest_rings = self.parameterAsSink(
-            parameters, self.OUTPUT_RINGS, context, ring_fields, QgsWkbTypes.Polygon, orig_crs
+            parameters, self.OUTPUT_RINGS, context, ring_fields, QgsWkbTypes.MultiPolygon, orig_crs
         )
         sink_overlaps, dest_overlaps = self.parameterAsSink(
-            parameters, self.OUTPUT_OVERLAPS, context, overlap_fields, QgsWkbTypes.Polygon, orig_crs
+            parameters, self.OUTPUT_OVERLAPS, context, overlap_fields, QgsWkbTypes.MultiPolygon, orig_crs
         )
 
-        pts = list(pts_source.getFeatures())
         primary_polys = []  # [(nome, geom_work)]
 
         for i, feat in enumerate(pts):
@@ -239,7 +265,7 @@ class AreasInfluenciaAlgorithm(QgsProcessingAlgorithm):
                 break
             if not feat.hasGeometry():
                 continue
-            pt_name = str(feat[name_field]) if (name_field and feat[name_field] is not None) else f"Ponto_{i + 1}"
+            pt_name = safe_str(feat[name_field], f"Ponto_{i + 1}") if name_field else f"Ponto_{i + 1}"
             g_work = QgsGeometry(feat.geometry())
             if to_work:
                 g_work.transform(to_work)
@@ -278,6 +304,7 @@ class AreasInfluenciaAlgorithm(QgsProcessingAlgorithm):
                 out_geom = QgsGeometry(ring_geom)
                 if to_orig:
                     out_geom.transform(to_orig)
+                out_geom.convertToMultiType()
 
                 out_f = QgsFeature(ring_fields)
                 out_f.setGeometry(out_geom)
@@ -304,6 +331,7 @@ class AreasInfluenciaAlgorithm(QgsProcessingAlgorithm):
                 out_inter = QgsGeometry(inter)
                 if to_orig:
                     out_inter.transform(to_orig)
+                out_inter.convertToMultiType()
                 ov_f = QgsFeature(overlap_fields)
                 ov_f.setGeometry(out_inter)
                 ov_f.setAttributes([name_a, name_b, round(inter.area() / 1_000_000.0, 4), pct, risk])
