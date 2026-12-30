@@ -35,13 +35,14 @@ def format_brl(value: float) -> str:
 
 def diagnose_four_ps(row: Dict[str, object], ticket_medio: float) -> Dict[str, str]:
     """Gera o diagnóstico dos 4 Ps Geográficos a partir dos indicadores do ponto."""
-    score = float(row.get("score_h3", 0.0))
-    renda = float(row.get("renda_media", 0.0))
-    pea_dia = float(row.get("pea_dia", 0.0))
-    pop_res = float(row.get("pop_res", 0.0))
-    conc = int(row.get("concorrentes", 0))
-    overlap = float(row.get("canibalizacao_pct", 0.0))
-    classe = str(row.get("classe_socio", "C"))
+    score = float(row.get("score_h3") or 0.0)
+    renda_raw = row.get("renda_media")
+    renda = float(renda_raw) if renda_raw is not None else None
+    pea_dia = float(row.get("pea_dia") or 0.0)
+    pop_res = float(row.get("pop_res") or 0.0)
+    conc = int(row.get("concorrentes") or 0)
+    overlap = float(row.get("canibalizacao_pct") or 0.0)
+    classe = str(row.get("classe_socio") or "SD")
 
     praca = (
         f"Score {format_float_br(score, 1)}/100 com {conc} concorrente(s) na área de influência e "
@@ -58,7 +59,12 @@ def diagnose_four_ps(row: Dict[str, object], ticket_medio: float) -> Dict[str, s
             "priorizar recorrência semanal, fidelização de vizinhança e abastecimento doméstico."
         )
 
-    if ticket_medio > 0 and renda > 0 and (ticket_medio / renda) > 0.025:
+    if renda is None or renda <= 0:
+        preco = (
+            "Renda por setor indisponível (sigilo IBGE / SD — sem imputação). "
+            "Validar poder de compra local antes de fixar o ticket médio."
+        )
+    elif ticket_medio > 0 and (ticket_medio / renda) > 0.025:
         preco = (
             f"Alerta de aderência: renda média {format_brl(renda)} (Classe {classe}) "
             f"pode pressionar o ticket médio de {format_brl(ticket_medio)}. Avaliar linha de entrada."
@@ -129,8 +135,8 @@ def build_executive_html_report(
               <td class="num"><strong>{format_float_br(float(cand.get('score_h3', 0)), 1)}</strong></td>
               <td class="num">{format_int_br(float(cand.get('pea_dia', 0)))}</td>
               <td class="num">{format_int_br(float(cand.get('pop_res', 0)))}</td>
-              <td class="num">{format_brl(float(cand.get('renda_media', 0)))}<br>
-                  <span class="muted">Classe {html.escape(str(cand.get('classe_socio', '-')))}</span></td>
+              <td class="num">{format_brl(float(cand['renda_media'])) if cand.get('renda_media') is not None else 'Sem dado'}<br>
+                  <span class="muted">Classe {html.escape(str(cand.get('classe_socio', 'SD')))}</span></td>
               <td class="num">{format_int_br(float(cand.get('huff_demanda', 0)))}<br>
                   <span class="muted">{format_float_br(float(cand.get('huff_share_pct', 0)), 1)}% share · +{format_int_br(float(cand.get('ganho_liquido', cand.get('huff_demanda', 0))))} líq.</span></td>
               <td class="num">{format_float_br(float(cand.get('canibalizacao_pct', 0)), 1)}%</td>

@@ -34,6 +34,7 @@ from ..core.math_models import (
     deterministic_kmeans,
     fisher_jenks_breaks,
     minmax_normalize,
+    percentile_normalize,
 )
 from ..core.qgis_compat import T_DBL, T_INT, T_STR, make_field, resolve_sirgas_utm_crs, safe_float
 
@@ -77,6 +78,11 @@ COMP_POLARITY = [
     "Confrontar / Aglomerar (mais concorrentes = maior atração — Hotelling)",
 ]
 
+NORM_MODES = [
+    "Percentil OCDE/JRC (robusto a outliers)",
+    "Min-Max Linear (0–100)",
+]
+
 CLUSTER_NAMES = [
     "Cluster 1 · Polo de Alto Potencial",
     "Cluster 2 · Eixo Residencial Qualificado",
@@ -101,6 +107,7 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
     FIELD_STORE_REVENUE = "FIELD_STORE_REVENUE"
     DEMOG_BASE = "DEMOG_BASE"
     WEIGHT_MODE = "WEIGHT_MODE"
+    NORM_MODE = "NORM_MODE"
     COMP_MODE = "COMP_MODE"
     AHP_MATRIX_JSON = "AHP_MATRIX_JSON"
     W_DEMOG = "W_DEMOG"
@@ -174,6 +181,14 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
                 self.COMP_MODE,
                 self.tr("Polaridade da Concorrência"),
                 options=COMP_POLARITY,
+                defaultValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterEnum(
+                self.NORM_MODE,
+                self.tr("Método de Normalização dos Indicadores (OCDE/JRC)"),
+                options=NORM_MODES,
                 defaultValue=0,
             )
         )
@@ -276,6 +291,7 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
         rev_field = self.parameterAsString(parameters, self.FIELD_STORE_REVENUE, context)
         demog_idx = self.parameterAsEnum(parameters, self.DEMOG_BASE, context)
         weight_idx = self.parameterAsEnum(parameters, self.WEIGHT_MODE, context)
+        norm_idx = self.parameterAsEnum(parameters, self.NORM_MODE, context)
         comp_idx = self.parameterAsEnum(parameters, self.COMP_MODE, context)
         ahp_raw = self.parameterAsString(parameters, self.AHP_MATRIX_JSON, context)
         ws_radius = self.parameterAsDouble(parameters, self.WHITESPACE_RADIUS_M, context)
@@ -327,10 +343,12 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
             pois_vals.append((safe_float(f["pois_cnt"]) or 0.0) if "pois_cnt" in in_field_names else 0.0)
             comp_vals.append((safe_float(f["conc_cnt"]) or 0.0) if "conc_cnt" in in_field_names else 0.0)
 
-        n_demog = minmax_normalize(demog_vals)
-        n_inc = minmax_normalize(inc_vals)
-        n_pois = minmax_normalize(pois_vals)
-        n_comp = minmax_normalize(comp_vals, invert=(comp_idx == 0))
+        norm_fn = percentile_normalize if norm_idx == 0 else minmax_normalize
+        norm_label = "Percentil OCDE/JRC" if norm_idx == 0 else "Min-Max"
+        n_demog = norm_fn(demog_vals)
+        n_inc = norm_fn(inc_vals)
+        n_pois = norm_fn(pois_vals)
+        n_comp = norm_fn(comp_vals, invert=(comp_idx == 0))
 
         feat_matrix = np.column_stack([n_demog, n_inc, n_pois, n_comp])
 
@@ -402,6 +420,7 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
 
         w_vec = np.asarray(weights, dtype=np.float64)
         scores = np.clip(feat_matrix @ w_vec, 0.0, 100.0)
+        score_pctils = percentile_normalize(scores.tolist())
 
         # Clusterização K-Means determinística (4 arquétipos)
         cluster_ids, _ = deterministic_kmeans(feat_matrix, k=4)
@@ -429,6 +448,12 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
         out_fields = QgsFields(grid_source.fields())
         for name, qtype in [
             ("score_h3", T_DBL),
+            ("score_pctil", T_DBL),
+            ("norm_metodo", T_STR),
+            ("sc_demog", T_DBL),
+            ("sc_renda", T_DBL),
+            ("sc_pois", T_DBL),
+            ("sc_comp", T_DBL),
             ("classe_jenks", T_INT),
             ("cluster_id", T_INT),
             ("cluster_nome", T_STR),
@@ -470,6 +495,12 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
             for col in orig_field_names:
                 new_feat.setAttribute(col, feat[col])
             new_feat.setAttribute("score_h3", sc)
+            new_feat.setAttribute("score_pctil", round(float(score_pctils[i]), 1))
+            new_feat.setAttribute("norm_metodo", norm_label)
+            new_feat.setAttribute("sc_demog", round(float(n_demog[i]), 1))
+            new_feat.setAttribute("sc_renda", round(float(n_inc[i]), 1))
+            new_feat.setAttribute("sc_pois", round(float(n_pois[i]), 1))
+            new_feat.setAttribute("sc_comp", round(float(n_comp[i]), 1))
             new_feat.setAttribute("classe_jenks", j_class)
             new_feat.setAttribute("cluster_id", c_id + 1)
             new_feat.setAttribute("cluster_nome", c_name)

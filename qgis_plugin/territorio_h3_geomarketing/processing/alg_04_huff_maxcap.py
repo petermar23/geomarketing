@@ -259,6 +259,12 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
                 ]
             )
 
+        if sum(demand_weights) <= 0.0:
+            feedback.pushWarning(
+                f"Demanda total zerada no campo '{dem_field}' (ex.: ausência de renda IBGE para 'pub_alvo_est'). "
+                "Selecione 'pea_dia' ou 'pop_res' em FIELD_DEMAND."
+            )
+
         def _extract_supply(src, attr_field, default_attr=100.0):
             coords, attrs = [], []
             if src is None:
@@ -317,13 +323,37 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
                     "lat": round(pt_ll.y(), 6),
                     "lng": round(pt_ll.x(), 6),
                     "cell_idx": best_cell_idx,
+                    "h3_id": safe_str(cell_f["h3_id"], "") if "h3_id" in grid_field_names else "",
                     "score_h3": (safe_float(cell_f["score_h3"]) or 0.0) if "score_h3" in grid_field_names else 0.0,
                     "pea_dia": (safe_float(cell_f["pea_dia"]) or 0.0) if "pea_dia" in grid_field_names else 0.0,
                     "pop_res": (safe_float(cell_f["pop_res"]) or 0.0) if "pop_res" in grid_field_names else 0.0,
-                    "renda_media": (safe_float(cell_f["renda_media"]) or 0.0) if "renda_media" in grid_field_names else 0.0,
+                    "renda_media": safe_float(cell_f["renda_media"]) if "renda_media" in grid_field_names else None,
+                    "pois_cnt": safe_int(cell_f["pois_cnt"], 0) if "pois_cnt" in grid_field_names else 0,
                     "concorrentes": safe_int(cell_f["conc_cnt"], 0) if "conc_cnt" in grid_field_names else 0,
-                    "classe_socio": safe_str(cell_f["classe_socio"], "-") if "classe_socio" in grid_field_names else "-",
+                    "classe_socio": safe_str(cell_f["classe_socio"], "SD") if "classe_socio" in grid_field_names else "SD",
+                    "classe_abep": safe_str(cell_f["classe_abep"], "SD") if "classe_abep" in grid_field_names else "SD",
+                    "classe_fgv": safe_str(cell_f["classe_fgv"], "SD") if "classe_fgv" in grid_field_names else "SD",
+                    "aderencia_pct": (safe_float(cell_f["aderencia_pct"]) or 0.0) if "aderencia_pct" in grid_field_names else 0.0,
+                    "alerta_armadilha1": safe_str(cell_f["alerta_armadilha1"], "OK") if "alerta_armadilha1" in grid_field_names else "OK",
                     "cluster_nome": safe_str(cell_f["cluster_nome"], "-") if "cluster_nome" in grid_field_names else "-",
+                    "sc_demog": (safe_float(cell_f["sc_demog"]) or 0.0) if "sc_demog" in grid_field_names else 0.0,
+                    "sc_renda": (safe_float(cell_f["sc_renda"]) or 0.0) if "sc_renda" in grid_field_names else 0.0,
+                    "sc_pois": (safe_float(cell_f["sc_pois"]) or 0.0) if "sc_pois" in grid_field_names else 0.0,
+                    "sc_comp": (safe_float(cell_f["sc_comp"]) or 0.0) if "sc_comp" in grid_field_names else 0.0,
+                    "score_pctil": safe_float(cell_f["score_pctil"]) if "score_pctil" in grid_field_names else None,
+                    "dens_hab_ha": safe_float(cell_f["dens_hab_ha"]) if "dens_hab_ha" in grid_field_names else None,
+                    "massa_renda_mes": safe_float(cell_f["massa_renda_mes"]) if "massa_renda_mes" in grid_field_names else None,
+                    "moradores_dom": safe_float(cell_f["moradores_dom"]) if "moradores_dom" in grid_field_names else None,
+                    "dom_ocup": safe_float(cell_f["dom_ocup"]) if "dom_ocup" in grid_field_names else None,
+                    "dom_temp": safe_float(cell_f["dom_temp"]) if "dom_temp" in grid_field_names else None,
+                    "dom_vagos": safe_float(cell_f["dom_vagos"]) if "dom_vagos" in grid_field_names else None,
+                    "pop_0_14": safe_float(cell_f["pop_0_14"]) if "pop_0_14" in grid_field_names else None,
+                    "pop_15_59": safe_float(cell_f["pop_15_59"]) if "pop_15_59" in grid_field_names else None,
+                    "pop_60_mais": safe_float(cell_f["pop_60_mais"]) if "pop_60_mais" in grid_field_names else None,
+                    "ind_envelhec": safe_float(cell_f["ind_envelhec"]) if "ind_envelhec" in grid_field_names else None,
+                    "renda_mediana": safe_float(cell_f["renda_mediana"]) if "renda_mediana" in grid_field_names else None,
+                    "razao_med_mediana": safe_float(cell_f["razao_med_mediana"]) if "razao_med_mediana" in grid_field_names else None,
+                    "perfil_dom": safe_str(cell_f["perfil_dom"], "Misto") if "perfil_dom" in grid_field_names else "Misto",
                 }
             )
 
@@ -364,12 +394,36 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
             ("nome", T_STR),
             ("lat", T_DBL),
             ("lng", T_DBL),
+            ("h3_id", T_STR),
             ("score_h3", T_DBL),
+            ("score_pctil", T_DBL),
+            ("perfil_dom", T_STR),
+            ("sc_demog", T_DBL),
+            ("sc_renda", T_DBL),
+            ("sc_pois", T_DBL),
+            ("sc_comp", T_DBL),
             ("pea_dia", T_DBL),
             ("pop_res", T_DBL),
+            ("dens_hab_ha", T_DBL),
             ("renda_media", T_DBL),
+            ("renda_mediana", T_DBL),
+            ("massa_renda_mes", T_DBL),
+            ("razao_med_mediana", T_DBL),
+            ("moradores_dom", T_DBL),
+            ("dom_ocup", T_DBL),
+            ("dom_temp", T_DBL),
+            ("dom_vagos", T_DBL),
+            ("pop_0_14", T_DBL),
+            ("pop_15_59", T_DBL),
+            ("pop_60_mais", T_DBL),
+            ("ind_envelhec", T_DBL),
             ("classe_socio", T_STR),
+            ("classe_abep", T_STR),
+            ("classe_fgv", T_STR),
+            ("aderencia_pct", T_DBL),
+            ("alerta_armadilha1", T_STR),
             ("cluster_nome", T_STR),
+            ("pois_cnt", T_INT),
             ("concorrentes", T_INT),
             ("huff_demanda", T_DBL),
             ("huff_share_pct", T_DBL),
@@ -431,29 +485,49 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
         for rank_i, row in enumerate(evaluated, start=1):
             f_out = QgsFeature(out_c_fields)
             f_out.setGeometry(row["feat"].geometry())
-            f_out.setAttributes(
-                [
-                    rank_i,
-                    row["nome"],
-                    row["lat"],
-                    row["lng"],
-                    row["score_h3"],
-                    row["pea_dia"],
-                    row["pop_res"],
-                    row["renda_media"],
-                    row["classe_socio"],
-                    row["cluster_nome"],
-                    row["concorrentes"],
-                    row["huff_demanda"],
-                    row["huff_share_pct"],
-                    row["ganho_liquido"],
-                    row["canibalizacao_pct"],
-                    row["receita_est_mes"],
-                    row["maxcap_demanda"],
-                    row["similaridade"],
-                    row["street_view_url"],
-                ]
-            )
+            f_out.setAttribute("rank", rank_i)
+            f_out.setAttribute("nome", row["nome"])
+            f_out.setAttribute("lat", row["lat"])
+            f_out.setAttribute("lng", row["lng"])
+            f_out.setAttribute("h3_id", row["h3_id"])
+            f_out.setAttribute("score_h3", row["score_h3"])
+            f_out.setAttribute("score_pctil", row["score_pctil"])
+            f_out.setAttribute("perfil_dom", row["perfil_dom"])
+            f_out.setAttribute("sc_demog", row["sc_demog"])
+            f_out.setAttribute("sc_renda", row["sc_renda"])
+            f_out.setAttribute("sc_pois", row["sc_pois"])
+            f_out.setAttribute("sc_comp", row["sc_comp"])
+            f_out.setAttribute("pea_dia", row["pea_dia"])
+            f_out.setAttribute("pop_res", row["pop_res"])
+            f_out.setAttribute("dens_hab_ha", row["dens_hab_ha"])
+            f_out.setAttribute("renda_media", row["renda_media"])
+            f_out.setAttribute("renda_mediana", row["renda_mediana"])
+            f_out.setAttribute("massa_renda_mes", row["massa_renda_mes"])
+            f_out.setAttribute("razao_med_mediana", row["razao_med_mediana"])
+            f_out.setAttribute("moradores_dom", row["moradores_dom"])
+            f_out.setAttribute("dom_ocup", row["dom_ocup"])
+            f_out.setAttribute("dom_temp", row["dom_temp"])
+            f_out.setAttribute("dom_vagos", row["dom_vagos"])
+            f_out.setAttribute("pop_0_14", row["pop_0_14"])
+            f_out.setAttribute("pop_15_59", row["pop_15_59"])
+            f_out.setAttribute("pop_60_mais", row["pop_60_mais"])
+            f_out.setAttribute("ind_envelhec", row["ind_envelhec"])
+            f_out.setAttribute("classe_socio", row["classe_socio"])
+            f_out.setAttribute("classe_abep", row["classe_abep"])
+            f_out.setAttribute("classe_fgv", row["classe_fgv"])
+            f_out.setAttribute("aderencia_pct", row["aderencia_pct"])
+            f_out.setAttribute("alerta_armadilha1", row["alerta_armadilha1"])
+            f_out.setAttribute("cluster_nome", row["cluster_nome"])
+            f_out.setAttribute("pois_cnt", row["pois_cnt"])
+            f_out.setAttribute("concorrentes", row["concorrentes"])
+            f_out.setAttribute("huff_demanda", row["huff_demanda"])
+            f_out.setAttribute("huff_share_pct", row["huff_share_pct"])
+            f_out.setAttribute("ganho_liquido", row["ganho_liquido"])
+            f_out.setAttribute("canibalizacao_pct", row["canibalizacao_pct"])
+            f_out.setAttribute("receita_est_mes", row["receita_est_mes"])
+            f_out.setAttribute("maxcap_demanda", row["maxcap_demanda"])
+            f_out.setAttribute("similaridade", row["similaridade"])
+            f_out.setAttribute("street_view_url", row["street_view_url"])
             sink_cand.addFeature(f_out, QgsFeatureSink.FastInsert)
 
         # Superfície de Probabilidade de Huff para o candidato vencedor (#1)

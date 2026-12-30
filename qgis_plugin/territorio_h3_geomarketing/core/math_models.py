@@ -120,6 +120,36 @@ def minmax_normalize(values: Sequence[float], invert: bool = False) -> np.ndarra
     return 100.0 - norm if invert else norm
 
 
+def percentile_normalize(values: Sequence[float], invert: bool = False) -> np.ndarray:
+    """
+    Normalização por percentil (metodologia OCDE/JRC) em NumPy puro para escala [0, 100].
+    Robusta a outliers extremos; usa ranking médio em empates.
+    Vetor constante ou unitário retorna 50.0.
+    """
+    arr = np.asarray(values, dtype=np.float64)
+    n = arr.size
+    if n == 0:
+        return arr
+    clean = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    if n == 1 or math.isclose(float(np.max(clean)), float(np.min(clean))):
+        return np.full_like(clean, 50.0)
+
+    order = np.argsort(clean, kind="mergesort")
+    ranks = np.empty(n, dtype=np.float64)
+    i = 0
+    while i < n:
+        j = i
+        val = clean[order[i]]
+        while j + 1 < n and clean[order[j + 1]] == val:
+            j += 1
+        avg_rank = 0.5 * (i + j)
+        ranks[order[i : j + 1]] = avg_rank
+        i = j + 1
+
+    pct = (ranks / float(n - 1)) * 100.0
+    return 100.0 - pct if invert else pct
+
+
 def calculate_ahp_weights(pairwise_matrix: Sequence[Sequence[float]]) -> Dict[str, object]:
     """
     Calcula pesos via Analytic Hierarchy Process (AHP — Saaty, 1980; Roig-Tierno et al., 2013).

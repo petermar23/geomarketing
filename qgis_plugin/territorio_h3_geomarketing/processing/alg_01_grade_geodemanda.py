@@ -388,10 +388,30 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
             pop_val = (pop_raw * pop_fator) if pop_raw is not None else 0.0
             inc_raw = safe_float(feat[income_field]) if has_income_field else None
             inc_val = (inc_raw * renda_fator) if (inc_raw is not None and inc_raw > 0) else None
+            med_raw = safe_float(feat["renda_mediana"]) if "renda_mediana" in census_field_names else None
+            med_val = (med_raw * renda_fator) if (med_raw is not None and med_raw > 0) else None
+
+            def _opt_cnt(cname: str, fator: float = 1.0):
+                if cname not in census_field_names:
+                    return None
+                v = safe_float(feat[cname])
+                return (v * fator) if v is not None else None
+
+            demog_extra = (
+                _opt_cnt("dom_ocupados"),
+                _opt_cnt("dom_temporada"),
+                _opt_cnt("dom_vagos"),
+                safe_float(feat["moradores_por_dom"]) if "moradores_por_dom" in census_field_names else None,
+                _opt_cnt("pop_0_14", pop_fator),
+                _opt_cnt("pop_15_59", pop_fator),
+                _opt_cnt("pop_60_mais", pop_fator),
+                _opt_cnt("total_responsaveis", pop_fator),
+                med_val,
+            )
             f_clone = QgsFeature(feat.id())
             f_clone.setGeometry(g)
             census_idx.addFeature(f_clone)
-            census_feats[feat.id()] = (g, area, pop_val, inc_val)
+            census_feats[feat.id()] = (g, area, pop_val, inc_val, demog_extra)
 
         # Indexa POIs e Concorrentes com pré-filtro bbox (4 GB RAM)
         def _index_points(src):
@@ -423,7 +443,20 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
         fields.append(make_field("h3_id", T_STR))
         fields.append(make_field("pop_res", T_DBL))
         fields.append(make_field("pea_dia", T_DBL))
+        fields.append(make_field("dens_hab_ha", T_DBL))
         fields.append(make_field("renda_media", T_DBL))
+        fields.append(make_field("renda_mediana", T_DBL))
+        fields.append(make_field("massa_renda_mes", T_DBL))
+        fields.append(make_field("razao_med_mediana", T_DBL))
+        fields.append(make_field("moradores_dom", T_DBL))
+        fields.append(make_field("dom_ocup", T_DBL))
+        fields.append(make_field("dom_temp", T_DBL))
+        fields.append(make_field("dom_vagos", T_DBL))
+        fields.append(make_field("pop_0_14", T_DBL))
+        fields.append(make_field("pop_15_59", T_DBL))
+        fields.append(make_field("pop_60_mais", T_DBL))
+        fields.append(make_field("ind_envelhec", T_DBL))
+        fields.append(make_field("perfil_dom", T_STR))
         fields.append(make_field("pois_cnt", T_INT))
         fields.append(make_field("conc_cnt", T_INT))
         fields.append(make_field("classe_abep", T_STR))
@@ -447,9 +480,27 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
             pop_sum = 0.0
             weighted_inc_num = 0.0
             weighted_inc_den = 0.0
+            weighted_med_num = 0.0
+            weighted_med_den = 0.0
+            w_mordom_num = 0.0
+            w_mordom_den = 0.0
+            dom_ocup_sum = 0.0
+            dom_temp_sum = 0.0
+            dom_vagos_sum = 0.0
+            pop_0_14_sum = 0.0
+            pop_15_59_sum = 0.0
+            pop_60_sum = 0.0
+            resp_sum = 0.0
+            has_dom_ocup = False
+            has_dom_temp = False
+            has_dom_vagos = False
+            has_0_14 = False
+            has_15_59 = False
+            has_60 = False
+            has_resp = False
 
             for cid in census_idx.intersects(bbox):
-                c_geom, c_area, c_pop, c_inc = census_feats[cid]
+                c_geom, c_area, c_pop, c_inc, d_extra = census_feats[cid]
                 if not hex_geom.intersects(c_geom):
                     continue
                 inter = hex_geom.intersection(c_geom)
@@ -459,13 +510,43 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
                 frac = min(1.0, inter_area / c_area)
                 contrib_pop = c_pop * frac
                 pop_sum += contrib_pop
+                weight = contrib_pop if contrib_pop > 0 else inter_area
                 # Preserva sigilo IBGE: só pondera renda quando o setor possui renda válida (> 0)
                 if c_inc is not None and c_inc > 0:
-                    weight = contrib_pop if contrib_pop > 0 else inter_area
                     weighted_inc_num += c_inc * weight
                     weighted_inc_den += weight
 
+                d_ocup, d_temp, d_vagos, m_dom, p014, p1559, p60, resp_v, c_med = d_extra
+                if c_med is not None and c_med > 0:
+                    weighted_med_num += c_med * weight
+                    weighted_med_den += weight
+                if m_dom is not None and m_dom > 0:
+                    w_mordom_num += m_dom * weight
+                    w_mordom_den += weight
+                if d_ocup is not None:
+                    dom_ocup_sum += d_ocup * frac
+                    has_dom_ocup = True
+                if d_temp is not None:
+                    dom_temp_sum += d_temp * frac
+                    has_dom_temp = True
+                if d_vagos is not None:
+                    dom_vagos_sum += d_vagos * frac
+                    has_dom_vagos = True
+                if p014 is not None:
+                    pop_0_14_sum += p014 * frac
+                    has_0_14 = True
+                if p1559 is not None:
+                    pop_15_59_sum += p1559 * frac
+                    has_15_59 = True
+                if p60 is not None:
+                    pop_60_sum += p60 * frac
+                    has_60 = True
+                if resp_v is not None:
+                    resp_sum += resp_v * frac
+                    has_resp = True
+
             avg_income = (weighted_inc_num / weighted_inc_den) if weighted_inc_den > 0 else None
+            avg_mediana = (weighted_med_num / weighted_med_den) if weighted_med_den > 0 else None
 
             pois_cnt = 0
             if pois_idx is not None:
@@ -480,20 +561,53 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
                         conc_cnt += 1
 
             pea_dia = compute_pea_dia(pop_sum, pois_cnt)
+            area_hex_ha = max(hex_geom.area() / 10000.0, 1e-6)
+            dens_hab_ha = round(pop_sum / area_hex_ha, 2)
+
+            if pea_dia > pop_sum * 1.25:
+                perfil_dom = "Polo Diurno"
+            elif pop_sum > pea_dia * 1.25:
+                perfil_dom = "Residencial"
+            else:
+                perfil_dom = "Misto"
+
             if avg_income is not None:
                 cl_abep = classify_abep(avg_income)
                 cl_fgv = classify_fgv(avg_income)
                 cl_active = cl_abep if criterion_idx == 0 else cl_fgv
                 align_pct = compute_target_alignment_pct(avg_income, min_inc, max_inc)
                 renda_out = round(avg_income, 2)
+                massa_renda_out = round(resp_sum * avg_income, 2) if (has_resp and resp_sum > 0) else None
             else:
                 cl_abep = "SD"
                 cl_fgv = "SD"
                 cl_active = "SD"
                 align_pct = 0.0
                 renda_out = None
+                massa_renda_out = None
 
-            target_est = round(max(pop_sum, pea_dia) * (align_pct / 100.0), 1)
+            mediana_out = round(avg_mediana, 2) if avg_mediana is not None else None
+            razao_mm_out = (
+                round(avg_income / avg_mediana, 2)
+                if (avg_income is not None and avg_mediana is not None and avg_mediana > 0)
+                else None
+            )
+            mor_dom_out = (
+                round(pop_sum / dom_ocup_sum, 2)
+                if (has_dom_ocup and dom_ocup_sum > 0)
+                else (round(w_mordom_num / w_mordom_den, 2) if w_mordom_den > 0 else None)
+            )
+            ind_env_out = (
+                round((pop_60_sum / pop_0_14_sum) * 100.0, 1)
+                if (has_60 and has_0_14 and pop_0_14_sum > 0)
+                else None
+            )
+
+            target_est = (
+                round(max(pop_sum, pea_dia) * (align_pct / 100.0), 1)
+                if avg_income is not None
+                else None
+            )
             trap1 = (
                 "ALERTA: Alta densidade com baixa aderencia a classe-alvo"
                 if (max(pop_sum, pea_dia) >= 600 and align_pct < 45.0)
@@ -506,23 +620,32 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
 
             out_feat = QgsFeature(fields)
             out_feat.setGeometry(out_geom)
-            out_feat.setAttributes(
-                [
-                    cell_id,
-                    round(pop_sum, 1),
-                    pea_dia,
-                    renda_out,
-                    pois_cnt,
-                    conc_cnt,
-                    cl_abep,
-                    cl_fgv,
-                    criterion_code,
-                    cl_active,
-                    align_pct,
-                    target_est,
-                    trap1,
-                ]
-            )
+            out_feat.setAttribute("h3_id", cell_id)
+            out_feat.setAttribute("pop_res", round(pop_sum, 1))
+            out_feat.setAttribute("pea_dia", pea_dia)
+            out_feat.setAttribute("dens_hab_ha", dens_hab_ha)
+            out_feat.setAttribute("renda_media", renda_out)
+            out_feat.setAttribute("renda_mediana", mediana_out)
+            out_feat.setAttribute("massa_renda_mes", massa_renda_out)
+            out_feat.setAttribute("razao_med_mediana", razao_mm_out)
+            out_feat.setAttribute("moradores_dom", mor_dom_out)
+            out_feat.setAttribute("dom_ocup", round(dom_ocup_sum, 1) if has_dom_ocup else None)
+            out_feat.setAttribute("dom_temp", round(dom_temp_sum, 1) if has_dom_temp else None)
+            out_feat.setAttribute("dom_vagos", round(dom_vagos_sum, 1) if has_dom_vagos else None)
+            out_feat.setAttribute("pop_0_14", round(pop_0_14_sum, 1) if has_0_14 else None)
+            out_feat.setAttribute("pop_15_59", round(pop_15_59_sum, 1) if has_15_59 else None)
+            out_feat.setAttribute("pop_60_mais", round(pop_60_sum, 1) if has_60 else None)
+            out_feat.setAttribute("ind_envelhec", ind_env_out)
+            out_feat.setAttribute("perfil_dom", perfil_dom)
+            out_feat.setAttribute("pois_cnt", pois_cnt)
+            out_feat.setAttribute("conc_cnt", conc_cnt)
+            out_feat.setAttribute("classe_abep", cl_abep)
+            out_feat.setAttribute("classe_fgv", cl_fgv)
+            out_feat.setAttribute("criterio_ativo", criterion_code)
+            out_feat.setAttribute("classe_socio", cl_active)
+            out_feat.setAttribute("aderencia_pct", align_pct)
+            out_feat.setAttribute("pub_alvo_est", target_est)
+            out_feat.setAttribute("alerta_armadilha1", trap1)
             sink.addFeature(out_feat, QgsFeatureSink.FastInsert)
             feedback.setProgress(int((i + 1) / total * 100))
 
