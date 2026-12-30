@@ -114,6 +114,7 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
     W_INCOME = "W_INCOME"
     W_POIS = "W_POIS"
     W_COMP = "W_COMP"
+    W_ACCESS = "W_ACCESS"
     WHITESPACE_RADIUS_M = "WHITESPACE_RADIUS_M"
     WHITESPACE_MIN_SCORE = "WHITESPACE_MIN_SCORE"
     OUTPUT = "OUTPUT"
@@ -259,6 +260,17 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
         )
         self.addParameter(
             QgsProcessingParameterNumber(
+                self.W_ACCESS,
+                self.tr("Peso Acessibilidade Viária — 5º critério (%, usado se houver vias)"),
+                type=QgsProcessingParameterNumber.Double,
+                defaultValue=10.0,
+                minValue=0.0,
+                maxValue=50.0,
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
                 self.WHITESPACE_RADIUS_M,
                 self.tr("Raio de Cobertura das Lojas Atuais p/ Áreas Brancas (m)"),
                 type=QgsProcessingParameterNumber.Double,
@@ -294,6 +306,7 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
         norm_idx = self.parameterAsEnum(parameters, self.NORM_MODE, context)
         comp_idx = self.parameterAsEnum(parameters, self.COMP_MODE, context)
         ahp_raw = self.parameterAsString(parameters, self.AHP_MATRIX_JSON, context)
+        w_access = self.parameterAsDouble(parameters, self.W_ACCESS, context)
         ws_radius = self.parameterAsDouble(parameters, self.WHITESPACE_RADIUS_M, context)
         ws_min_score = self.parameterAsDouble(parameters, self.WHITESPACE_MIN_SCORE, context)
 
@@ -419,7 +432,38 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
             feedback.pushInfo(f"Pesos manuais normalizados: {[round(w*100,1) for w in weights]}%")
 
         w_vec = np.asarray(weights, dtype=np.float64)
-        scores = np.clip(feat_matrix @ w_vec, 0.0, 100.0)
+        scores_4 = np.clip(feat_matrix @ w_vec, 0.0, 100.0)
+
+        # 5º Critério opcional — Acessibilidade Viária (zero imputação quando ausente)
+        sc_acess_list: list = [None] * len(feats)
+        has_access_data = False
+        if "dist_via_m" in in_field_names and w_access > 0:
+            valid_idx = []
+            valid_dists = []
+            for idx_f, f in enumerate(feats):
+                dv = safe_float(f["dist_via_m"])
+                if dv is not None and dv >= 0.0:
+                    valid_idx.append(idx_f)
+                    valid_dists.append(dv)
+            if valid_idx:
+                has_access_data = True
+                norm_acess = norm_fn(valid_dists, invert=True)
+                for pos, idx_f in enumerate(valid_idx):
+                    sc_acess_list[idx_f] = round(float(norm_acess[pos]), 1)
+                alpha = max(0.0, min(0.5, float(w_access) / 100.0))
+                scores = np.array(scores_4, copy=True)
+                for pos, idx_f in enumerate(valid_idx):
+                    scores[idx_f] = (1.0 - alpha) * scores_4[idx_f] + alpha * float(norm_acess[pos])
+                scores = np.clip(scores, 0.0, 100.0)
+                method_label = f"{method_label} + Acessib. {w_access:.0f}%"
+                feedback.pushInfo(
+                    f"5º critério Acessibilidade Viária ativo ({len(valid_idx)} células, peso {w_access:.0f}%)."
+                )
+            else:
+                scores = scores_4
+        else:
+            scores = scores_4
+
         score_pctils = percentile_normalize(scores.tolist())
 
         # Clusterização K-Means determinística (4 arquétipos)
@@ -454,6 +498,7 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
             ("sc_renda", T_DBL),
             ("sc_pois", T_DBL),
             ("sc_comp", T_DBL),
+            ("sc_acess", T_DBL),
             ("classe_jenks", T_INT),
             ("cluster_id", T_INT),
             ("cluster_nome", T_STR),
@@ -501,6 +546,7 @@ class PesosScoreMulticriterioAlgorithm(QgsProcessingAlgorithm):
             new_feat.setAttribute("sc_renda", round(float(n_inc[i]), 1))
             new_feat.setAttribute("sc_pois", round(float(n_pois[i]), 1))
             new_feat.setAttribute("sc_comp", round(float(n_comp[i]), 1))
+            new_feat.setAttribute("sc_acess", sc_acess_list[i] if has_access_data else None)
             new_feat.setAttribute("classe_jenks", j_class)
             new_feat.setAttribute("cluster_id", c_id + 1)
             new_feat.setAttribute("cluster_nome", c_name)

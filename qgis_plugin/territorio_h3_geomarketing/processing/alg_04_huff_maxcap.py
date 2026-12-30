@@ -46,6 +46,7 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
     CANDIDATE_ATTR = "CANDIDATE_ATTR"
     HUFF_BETA = "HUFF_BETA"
     MAXCAP_RADIUS_M = "MAXCAP_RADIUS_M"
+    EXCLUSIVITY_RADIUS_M = "EXCLUSIVITY_RADIUS_M"
     TICKET_MEDIO = "TICKET_MEDIO"
     OUTPUT_CANDIDATES = "OUTPUT_CANDIDATES"
     OUTPUT_HUFF_SURFACE = "OUTPUT_HUFF_SURFACE"
@@ -173,6 +174,16 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
         )
         self.addParameter(
             QgsProcessingParameterNumber(
+                self.EXCLUSIVITY_RADIUS_M,
+                self.tr("Raio de Exclusividade Contratual das Lojas Próprias (m, 0 = off)"),
+                type=QgsProcessingParameterNumber.Double,
+                defaultValue=0.0,
+                minValue=0.0,
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
                 self.TICKET_MEDIO,
                 self.tr("Ticket Médio Mensal por Consumidor Capturado (R$ — p/ projeção de receita)"),
                 type=QgsProcessingParameterNumber.Double,
@@ -207,6 +218,7 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
         cand_attr = self.parameterAsDouble(parameters, self.CANDIDATE_ATTR, context)
         beta = self.parameterAsDouble(parameters, self.HUFF_BETA, context)
         maxcap_r = self.parameterAsDouble(parameters, self.MAXCAP_RADIUS_M, context)
+        excl_r = self.parameterAsDouble(parameters, self.EXCLUSIVITY_RADIUS_M, context)
         ticket = self.parameterAsDouble(parameters, self.TICKET_MEDIO, context)
 
         tctx = context.transformContext()
@@ -265,12 +277,14 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
                 "Selecione 'pea_dia' ou 'pop_res' em FIELD_DEMAND."
             )
 
-        def _extract_supply(src, attr_field, default_attr=100.0):
-            coords, attrs = [], []
+        def _extract_supply(src, attr_field, default_attr=100.0, prefix="Loja"):
+            coords, attrs, names = [], [], []
             if src is None:
-                return coords, attrs
+                return coords, attrs, names
             xf = _to_work(src.sourceCrs())
-            for sf in src.getFeatures():
+            s_cols = set(src.fields().names())
+            nm_col = "nome" if "nome" in s_cols else ("name" if "name" in s_cols else None)
+            for si, sf in enumerate(src.getFeatures(), start=1):
                 if not sf.hasGeometry():
                     continue
                 sg = QgsGeometry(sf.geometry())
@@ -281,10 +295,12 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
                 val_raw = safe_float(sf[attr_field]) if attr_field else None
                 val = val_raw if val_raw is not None else default_attr
                 attrs.append(max(1.0, val))
-            return coords, attrs
+                nm = safe_str(sf[nm_col], "") if nm_col else ""
+                names.append(nm if nm else f"{prefix}_{si}")
+            return coords, attrs, names
 
-        own_coords, own_attrs = _extract_supply(own_src, own_attr_field, default_attr=110.0)
-        comp_coords, comp_attrs = _extract_supply(comp_src, comp_attr_field, default_attr=100.0)
+        own_coords, own_attrs, own_names = _extract_supply(own_src, own_attr_field, default_attr=110.0, prefix="Loja")
+        comp_coords, comp_attrs, _ = _extract_supply(comp_src, comp_attr_field, default_attr=100.0, prefix="Conc")
 
         # Extrai candidatos
         cand_feats = list(cand_src.getFeatures())
@@ -354,6 +370,12 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
                     "renda_mediana": safe_float(cell_f["renda_mediana"]) if "renda_mediana" in grid_field_names else None,
                     "razao_med_mediana": safe_float(cell_f["razao_med_mediana"]) if "razao_med_mediana" in grid_field_names else None,
                     "perfil_dom": safe_str(cell_f["perfil_dom"], "Misto") if "perfil_dom" in grid_field_names else "Misto",
+                    "dist_via_m": safe_float(cell_f["dist_via_m"]) if "dist_via_m" in grid_field_names else None,
+                    "sc_acess": safe_float(cell_f["sc_acess"]) if "sc_acess" in grid_field_names else None,
+                    "ensino_cnt": safe_int(cell_f["ensino_cnt"], 0) if "ensino_cnt" in grid_field_names else 0,
+                    "saude_cnt": safe_int(cell_f["saude_cnt"], 0) if "saude_cnt" in grid_field_names else 0,
+                    "restricao_flag": safe_int(cell_f["restricao_flag"], 0) if "restricao_flag" in grid_field_names else 0,
+                    "restricao_desc": safe_str(cell_f["restricao_desc"], "OK") if "restricao_desc" in grid_field_names else "OK",
                 }
             )
 
@@ -402,6 +424,15 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
             ("sc_renda", T_DBL),
             ("sc_pois", T_DBL),
             ("sc_comp", T_DBL),
+            ("sc_acess", T_DBL),
+            ("dist_via_m", T_DBL),
+            ("ensino_cnt", T_INT),
+            ("saude_cnt", T_INT),
+            ("restricao_flag", T_INT),
+            ("restricao_desc", T_STR),
+            ("conflito_excl", T_INT),
+            ("loja_conflito", T_STR),
+            ("dist_loja_prox_m", T_DBL),
             ("pea_dia", T_DBL),
             ("pop_res", T_DBL),
             ("dens_hab_ha", T_DBL),
@@ -462,6 +493,18 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
                 beta=beta,
                 precomputed_own_before=precomputed_own_before,
             )
+            dist_loja_prox = None
+            conflito_excl = 0
+            loja_conflito = ""
+            if own_coords:
+                cx, cy = cand_coords[idx]
+                dists_own = [((cx - ox) ** 2 + (cy - oy) ** 2) ** 0.5 for ox, oy in own_coords]
+                min_i = int(np.argmin(dists_own))
+                dist_loja_prox = round(float(dists_own[min_i]), 1)
+                if excl_r > 0 and dist_loja_prox <= excl_r:
+                    conflito_excl = 1
+                    loja_conflito = own_names[min_i]
+
             evaluated.append(
                 {
                     **meta,
@@ -473,6 +516,9 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
                     "receita_est_mes": round(impact["captured_demand"] * ticket, 2),
                     "maxcap_demanda": maxcap_res[idx]["maxcap_demand"],
                     "similaridade": sim_vals[idx] if idx < len(sim_vals) else 0.0,
+                    "dist_loja_prox_m": dist_loja_prox,
+                    "conflito_excl": conflito_excl,
+                    "loja_conflito": loja_conflito,
                     "street_view_url": f"https://www.google.com/maps/@?api=1&map_action=pano&viewpoint={meta['lat']:.6f},{meta['lng']:.6f}",
                 }
             )
@@ -497,6 +543,15 @@ class HuffMaxCapAlgorithm(QgsProcessingAlgorithm):
             f_out.setAttribute("sc_renda", row["sc_renda"])
             f_out.setAttribute("sc_pois", row["sc_pois"])
             f_out.setAttribute("sc_comp", row["sc_comp"])
+            f_out.setAttribute("sc_acess", row["sc_acess"])
+            f_out.setAttribute("dist_via_m", row["dist_via_m"])
+            f_out.setAttribute("ensino_cnt", row["ensino_cnt"])
+            f_out.setAttribute("saude_cnt", row["saude_cnt"])
+            f_out.setAttribute("restricao_flag", row["restricao_flag"])
+            f_out.setAttribute("restricao_desc", row["restricao_desc"])
+            f_out.setAttribute("conflito_excl", row["conflito_excl"])
+            f_out.setAttribute("loja_conflito", row["loja_conflito"])
+            f_out.setAttribute("dist_loja_prox_m", row["dist_loja_prox_m"])
             f_out.setAttribute("pea_dia", row["pea_dia"])
             f_out.setAttribute("pop_res", row["pop_res"])
             f_out.setAttribute("dens_hab_ha", row["dens_hab_ha"])

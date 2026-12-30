@@ -3,7 +3,7 @@ name=Território H3 — Geomarketing & Localização
 qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 description=Plugin de geomarketing em dois estágios (Grade H3/Hexagonal, PEA-Dia, ABEP/FGV, AHP/PCA/OLS, K-Means, Isócronas OSM, Modelo de Huff, MaxCap e Relatório Executivo com Street View).
-version=2.3.0
+version=2.4.0
 author=Território H3 Geomarketing
 email=geomarketing@territorioh3.local
 about=Suíte aberta de inteligência geográfica para QGIS fundamentada em Montejano & Cruz Bello (2018), Huff (1963), Roig-Tierno et al. (2013), Baviera-Puig et al. (2016), Dantas (2021) e Salgado/Libório et al. (2019). Executa sem dependências externas obrigatórias (NumPy nativo do QGIS, com suporte opcional à biblioteca h3 e fallback automático para grade hexagonal métrica SIRGAS 2000 UTM).
@@ -17,7 +17,9 @@ experimental=False
 deprecated=False
 hasProcessingProvider=yes
 supportsQt6=True
-changelog=2.3.0
+changelog=2.4.0
+    - Implementação SDD (SPEC territorio_h3_v240): 5º critério de Acessibilidade Viária (dist_via_m / sc_acess, automático em SP via tema_18_osm_roads_utm* e opcional em MS/SP com fallback NULL sem regressão), Restrições Ambientais Silver tema_04_* + equipamentos sensíveis CNEFE (4 Ensino / 5 Saúde), Polígono Livre interativo com soma ponderada no Relatório Ao Vivo e Zonas de Exclusividade de Franquia (09_zonas_exclusividade_<slug>.gpkg, estilo tracejado vermelho-vinho + alerta de conflito contratual)
+    2.3.0
     - Implementação SDD (SPEC territorio_h3_v230): normalização Percentil OCDE/JRC (robusta a outliers, opcional vs. Min-Max), selos Top X% / Fit % / Perfil Dominante (Residencial, Polo Diurno, Misto), Massa de Renda Total (R$/mês, preservando NULL) com 5º estilo rápido sem azul, densidade hab/ha, moradores/domicílio, domicílios ocupados/temporada/vagos, faixas etárias (0-14, 15-59, 60+, índice de envelhecimento), desigualdade (Média/Mediana), Benchmark Triplo (Célula × Município × Estado), presets Delivery (ONU 400m, Bike 14 km/h, Moto 32 km/h), Entorno Rápido (500m / 1km / 2km) e Exportação de Roteiro de Campo (CSV + KML com links Street View/Maps)
     2.2.0
     - Novo Relatório Ao Vivo lateral (QTextBrowser nativo Qt, zero Chromium, < 4 GB RAM) na aba Relatório: resumo executivo do município com Top 3 microáreas clicáveis, inspeção direta de qualquer hexágono no mapa (Inspecionar Célula), decomposição do Score em 4 barras (sc_demog/sc_renda/sc_pois/sc_comp), auditoria ABEP/FGV 2024 + Benchmark IBGE 2022, alertas (Armadilha 1, preço e canibalização), 3 anéis de influência, Modelo de Huff/MaxCap, 4 Ps Geográficos e promoção em 1 clique (+ Avaliar Ponto)

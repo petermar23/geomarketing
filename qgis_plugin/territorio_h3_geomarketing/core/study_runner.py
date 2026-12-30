@@ -20,17 +20,21 @@ import processing
 from qgis.core import (
     QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
+    QgsFeature,
+    QgsFeatureRequest,
     QgsGeometry,
     QgsProcessingContext,
     QgsProcessingFeedback,
+    QgsVectorFileWriter,
     QgsVectorLayer,
 )
 
 from ..infrastructure.geopeter_connector import GeoPeterConnector
-from .qgis_compat import READONLY_DIR_NAMES, safe_float, safe_int, safe_str
+from .qgis_compat import T_DBL, T_STR, READONLY_DIR_NAMES, make_field, safe_float, safe_int, safe_str
 from .report_builder import build_google_maps_url, build_street_view_url
 from .styles_qml import (
     apply_candidates_renderer_and_actions,
+    apply_exclusivity_renderer,
     apply_huff_renderer,
     apply_overlaps_renderer,
     apply_rings_renderer,
@@ -120,6 +124,9 @@ def run_stage1_macro(
     comp_idx: int = 0,
     ahp_matrix_json: str = "",
     manual_weights: tuple = (35.0, 30.0, 20.0, 15.0),
+    w_access: float = 10.0,
+    roads_source=None,
+    restrictions_source=None,
     field_store_revenue: str = "",
     ws_radius_m: float = 1500.0,
     ws_min_score: float = 65.0,
@@ -133,6 +140,7 @@ def run_stage1_macro(
     conn = GeoPeterConnector()
     fb.pushInfo(f"[1/3] Resolvendo bases de {nome_municipio}/{uf} (IBGE {codigo_ibge})...")
 
+    extra_restr_path = str(restrictions_source) if isinstance(restrictions_source, (str, Path)) else None
     mun_ctx = conn.preparar_contexto_municipio(
         uf=uf,
         nome_municipio=nome_municipio,
@@ -140,6 +148,7 @@ def run_stage1_macro(
         apenas_urbana=apenas_urbana,
         transform_context=ctx.transformContext(),
         dir_saida_override=dir_saida_override,
+        extra_restrictions_path=extra_restr_path,
     )
     benchmark_renda = conn.consultar_benchmark_renda_municipio(uf, codigo_ibge)
     benchmark_renda_uf = conn.consultar_benchmark_renda_estado(uf)
@@ -156,6 +165,8 @@ def run_stage1_macro(
 
     stores_lyr = _load_source_if_path(stores_source)
     comp_lyr = _load_source_if_path(comp_source)
+    roads_lyr = _load_source_if_path(roads_source) or _load_source_if_path(mun_ctx.get("malha_viaria_path"))
+    restr_lyr = mun_ctx.get("restricoes_layer")
 
     fb.pushInfo("[2/3] Gerando grade hexagonal (Algoritmo 1A)...")
     params_1a = {
@@ -165,6 +176,8 @@ def run_stage1_macro(
         "FIELD_INCOME": mun_ctx["campo_renda"],
         "INPUT_POIS": mun_ctx["pois_layer"],
         "INPUT_COMPETITORS": comp_lyr,
+        "INPUT_ROADS": roads_lyr,
+        "INPUT_RESTRICTIONS": restr_lyr,
         "H3_RESOLUTION": int(res_idx),
         "SOCIO_CRITERION": int(criterion_idx),
         "TARGET_MIN_INCOME": float(target_min_income),
@@ -175,6 +188,7 @@ def run_stage1_macro(
         "OUTPUT": out_1a,
     }
     res_1a_path = processing.run("territorio_h3:grade_geodemanda", params_1a, context=ctx, feedback=fb)["OUTPUT"]
+    roads_lyr = None
 
     w_demog, w_inc, w_pois, w_comp = (float(x) for x in manual_weights[:4])
     fb.pushInfo("[3/3] Calculando score multicritério, K-Means e Áreas Brancas (Algoritmo 1B)...")
@@ -190,6 +204,7 @@ def run_stage1_macro(
         "W_INCOME": w_inc,
         "W_POIS": w_pois,
         "W_COMP": w_comp,
+        "W_ACCESS": float(w_access),
         "INPUT_STORES": stores_lyr,
         "FIELD_STORE_REVENUE": str(field_store_revenue or ""),
         "WHITESPACE_RADIUS_M": float(ws_radius_m),
@@ -205,6 +220,8 @@ def run_stage1_macro(
     top_score = 0.0
     metodo_pesos = ""
     criterio_ativo = ""
+    has_access_crit = False
+    restrictions_cells = 0
     top_cells = []
     if vl_1b.isValid():
         cells_count = int(vl_1b.featureCount())
@@ -219,6 +236,10 @@ def run_stage1_macro(
         for ft in vl_1b.getFeatures():
             if "area_branca" in fnames and safe_int(ft["area_branca"], 0) == 1:
                 white_space_count += 1
+            if "sc_acess" in fnames and safe_float(ft["sc_acess"]) is not None:
+                has_access_crit = True
+            if "restricao_flag" in fnames and safe_int(ft["restricao_flag"], 0) == 1:
+                restrictions_cells += 1
             rv = safe_float(ft["renda_media"]) if "renda_media" in fnames else None
             if rv is not None and rv > 0:
                 valid_income_cells += 1
@@ -254,6 +275,12 @@ def run_stage1_macro(
                             "cluster_nome": safe_str(ft["cluster_nome"], "-") if "cluster_nome" in fnames else "-",
                             "pois_cnt": safe_int(ft["pois_cnt"], 0) if "pois_cnt" in fnames else 0,
                             "conc_cnt": safe_int(ft["conc_cnt"], 0) if "conc_cnt" in fnames else 0,
+                            "ensino_cnt": safe_int(ft["ensino_cnt"], 0) if "ensino_cnt" in fnames else 0,
+                            "saude_cnt": safe_int(ft["saude_cnt"], 0) if "saude_cnt" in fnames else 0,
+                            "dist_via_m": safe_float(ft["dist_via_m"]) if "dist_via_m" in fnames else None,
+                            "sc_acess": safe_float(ft["sc_acess"]) if "sc_acess" in fnames else None,
+                            "restricao_flag": safe_int(ft["restricao_flag"], 0) if "restricao_flag" in fnames else 0,
+                            "restricao_desc": safe_str(ft["restricao_desc"], "OK") if "restricao_desc" in fnames else "OK",
                             "area_branca": safe_int(ft["area_branca"], 0) if "area_branca" in fnames else 0,
                             "lat": round(pt_ll.y(), 6) if pt_ll is not None else 0.0,
                             "lng": round(pt_ll.x(), 6) if pt_ll is not None else 0.0,
@@ -280,6 +307,8 @@ def run_stage1_macro(
         "cells_count": cells_count,
         "white_space_count": white_space_count,
         "valid_income_cells": valid_income_cells,
+        "has_access_criterion": has_access_crit,
+        "restrictions_cells": restrictions_cells,
         "top_score": round(top_score, 1),
         "top_cells": top_cells,
         "metodo_pesos": metodo_pesos,
@@ -309,6 +338,7 @@ def run_stage2_micro(
     field_own_attr: str = "",
     field_comp_attr: str = "",
     maxcap_radius_m: float = 1500.0,
+    exclusivity_radius_m: float = 0.0,
     study_title: str = "",
     business_question: str = "",
     socio_criterion_label: str = "",
@@ -403,6 +433,7 @@ def run_stage2_micro(
             "CANDIDATE_ATTR": float(candidate_attr),
             "HUFF_BETA": float(huff_beta),
             "MAXCAP_RADIUS_M": float(maxcap_radius_m),
+            "EXCLUSIVITY_RADIUS_M": float(exclusivity_radius_m),
             "TICKET_MEDIO": float(ticket_medio),
             "OUTPUT_CANDIDATES": out_ranking,
             "OUTPUT_HUFF_SURFACE": out_huff,
@@ -410,6 +441,49 @@ def run_stage2_micro(
         context=ctx,
         feedback=fb,
     )
+
+    # Zonas de Exclusividade Contratual de Franquia (buffers métricos em SIRGAS 2000 UTM)
+    exclusivity_path: Optional[str] = None
+    if float(exclusivity_radius_m) > 0 and stores_lyr is not None and stores_lyr.featureCount() > 0:
+        epsg_utm = int(stage1_ctx.get("epsg_utm") or 31981)
+        utm_crs = QgsCoordinateReferenceSystem(f"EPSG:{epsg_utm}")
+        s_crs = stores_lyr.sourceCrs() if hasattr(stores_lyr, "sourceCrs") else stores_lyr.crs()
+        to_utm_s = QgsCoordinateTransform(s_crs, utm_crs, ctx.transformContext()) if s_crs != utm_crs else None
+        excl_vl = QgsVectorLayer(f"MultiPolygon?crs=EPSG:{epsg_utm}", "exclusividade", "memory")
+        pr_e = excl_vl.dataProvider()
+        pr_e.addAttributes([make_field("loja_nome", T_STR), make_field("raio_excl_m", T_DBL), make_field("area_km2", T_DBL)])
+        excl_vl.updateFields()
+        s_cols = set(stores_lyr.fields().names())
+        nm_col = "nome" if "nome" in s_cols else ("name" if "name" in s_cols else None)
+        feats_e = []
+        for si, sf in enumerate(stores_lyr.getFeatures(), start=1):
+            if not sf.hasGeometry():
+                continue
+            sg = QgsGeometry(sf.geometry())
+            if to_utm_s is not None:
+                sg.transform(to_utm_s)
+            buf = sg.buffer(float(exclusivity_radius_m), 24)
+            buf.convertToMultiType()
+            nm = safe_str(sf[nm_col], "") if nm_col else ""
+            ft_e = QgsFeature(excl_vl.fields())
+            ft_e.setGeometry(buf)
+            ft_e.setAttribute("loja_nome", nm if nm else f"Loja_{si}")
+            ft_e.setAttribute("raio_excl_m", float(exclusivity_radius_m))
+            ft_e.setAttribute("area_km2", round(buf.area() / 1_000_000.0, 2))
+            feats_e.append(ft_e)
+        if feats_e:
+            pr_e.addFeatures(feats_e)
+            excl_vl.updateExtents()
+            out_excl = _ensure_safe_output_file(dir_saida / f"09_zonas_exclusividade_{slug}.gpkg")
+            opts = QgsVectorFileWriter.SaveVectorOptions()
+            opts.driverName = "GPKG"
+            opts.actionOnExistingFile = QgsVectorFileWriter.CreateOrOverwriteFile
+            err_e = QgsVectorFileWriter.writeAsVectorFormatV3(excl_vl, out_excl, ctx.transformContext(), opts)
+            code_e = err_e[0] if isinstance(err_e, tuple) else err_e
+            if code_e == QgsVectorFileWriter.NoError:
+                exclusivity_path = out_excl
+                fb.pushInfo(f"  Zonas de Exclusividade geradas ({len(feats_e)} lojas, raio {exclusivity_radius_m:.0f} m).")
+        excl_vl = None
 
     fb.pushInfo("[3/3] Gerando Relatório Executivo HTML + Street View (2C)...")
     criterio_ref = str(stage1_ctx.get("criterio_ativo") or "ABEP")
@@ -507,6 +581,16 @@ def run_stage2_micro(
                     "sc_renda": (safe_float(ft["sc_renda"]) or 0.0) if "sc_renda" in fnames else 0.0,
                     "sc_pois": (safe_float(ft["sc_pois"]) or 0.0) if "sc_pois" in fnames else 0.0,
                     "sc_comp": (safe_float(ft["sc_comp"]) or 0.0) if "sc_comp" in fnames else 0.0,
+                    "sc_acess": safe_float(ft["sc_acess"]) if "sc_acess" in fnames else None,
+                    "dist_via_m": safe_float(ft["dist_via_m"]) if "dist_via_m" in fnames else None,
+                    "ensino_cnt": safe_int(ft["ensino_cnt"], 0) if "ensino_cnt" in fnames else 0,
+                    "saude_cnt": safe_int(ft["saude_cnt"], 0) if "saude_cnt" in fnames else 0,
+                    "restricao_flag": safe_int(ft["restricao_flag"], 0) if "restricao_flag" in fnames else 0,
+                    "restricao_desc": safe_str(ft["restricao_desc"], "OK") if "restricao_desc" in fnames else "OK",
+                    "conflito_excl": safe_int(ft["conflito_excl"], 0) if "conflito_excl" in fnames else 0,
+                    "loja_conflito": safe_str(ft["loja_conflito"], "") if "loja_conflito" in fnames else "",
+                    "dist_loja_prox_m": safe_float(ft["dist_loja_prox_m"]) if "dist_loja_prox_m" in fnames else None,
+                    "exclusivity_radius_m": float(exclusivity_radius_m),
                     "huff_demanda": (safe_float(ft["huff_demanda"]) or 0.0) if "huff_demanda" in fnames else 0.0,
                     "huff_share_pct": (safe_float(ft["huff_share_pct"]) or 0.0) if "huff_share_pct" in fnames else 0.0,
                     "ganho_liquido": (safe_float(ft["ganho_liquido"]) or 0.0) if "ganho_liquido" in fnames else 0.0,
@@ -536,6 +620,7 @@ def run_stage2_micro(
         "overlaps_path": res_2a["OUTPUT_OVERLAPS"],
         "ranking_path": res_2b["OUTPUT_CANDIDATES"],
         "huff_surface_path": res_2b["OUTPUT_HUFF_SURFACE"],
+        "exclusivity_path": exclusivity_path,
         "report_html_path": res_2c["OUTPUT_HTML"],
         "ranking_rows": ranking_rows,
     }
@@ -576,6 +661,7 @@ def load_results_into_project(
     # Ordem de desenho (topo -> base): candidatos, sobreposições, anéis, huff, grade/score
     specs = [
         ("ranking", stage_paths.get("ranking_path"), "Ranking Candidatos (Huff + Street View)", apply_candidates_renderer_and_actions),
+        ("exclusivity", stage_paths.get("exclusivity_path"), "Zonas de Exclusividade (Franquia)", apply_exclusivity_renderer),
         ("overlaps", stage_paths.get("overlaps_path"), "Sobreposições (Canibalização)", apply_overlaps_renderer),
         ("rings", stage_paths.get("rings_path"), "Áreas de Influência (3 Anéis)", apply_rings_renderer),
         ("huff", stage_paths.get("huff_surface_path"), "Superfície de Probabilidade Huff (#1)", apply_huff_renderer),
@@ -686,3 +772,138 @@ def export_field_itinerary(
     )
     kml_path.write_text(kml_text, encoding="utf-8")
     return {"csv_path": str(csv_path), "kml_path": str(kml_path)}
+
+
+def aggregate_polygon_on_grade(
+    grade_layer: QgsVectorLayer,
+    poly_geom: QgsGeometry,
+    poly_crs: QgsCoordinateReferenceSystem,
+    epsg_utm: int,
+    transform_context=None,
+) -> Dict[str, object]:
+    """
+    Agrega indicadores da grade hexagonal dentro de um Polígono Livre desenhado
+    (ou selecionado), ponderando por fração de área em CRS métrico SIRGAS 2000 UTM
+    e preservando NULL em renda quando não houver células válidas.
+    """
+    utm_crs = QgsCoordinateReferenceSystem(f"EPSG:{int(epsg_utm)}")
+    tctx = transform_context
+    if tctx is None:
+        from qgis.core import QgsProject
+
+        tctx = QgsProject.instance().transformContext()
+
+    p_utm = QgsGeometry(poly_geom)
+    if poly_crs.isValid() and poly_crs != utm_crs:
+        p_utm.transform(QgsCoordinateTransform(poly_crs, utm_crs, tctx))
+    p_utm = p_utm.makeValid()
+    area_m2 = max(p_utm.area(), 0.0)
+    area_ha = area_m2 / 10000.0
+    area_km2 = area_m2 / 1_000_000.0
+
+    vl_crs = grade_layer.crs()
+    to_utm = QgsCoordinateTransform(vl_crs, utm_crs, tctx) if vl_crs != utm_crs else None
+    bbox_vl = (
+        QgsCoordinateTransform(utm_crs, vl_crs, tctx).transformBoundingBox(p_utm.boundingBox())
+        if vl_crs != utm_crs
+        else p_utm.boundingBox()
+    )
+
+    fnames = set(grade_layer.fields().names())
+    pop_sum = 0.0
+    pea_sum = 0.0
+    massa_sum = 0.0
+    w_inc_num = 0.0
+    w_inc_den = 0.0
+    w_score_num = 0.0
+    w_score_den = 0.0
+    pois_sum = 0.0
+    conc_sum = 0.0
+    ensino_sum = 0.0
+    saude_sum = 0.0
+    p014_sum = 0.0
+    p1559_sum = 0.0
+    p60_sum = 0.0
+    docup_sum = 0.0
+    dtemp_sum = 0.0
+    dvag_sum = 0.0
+    cells_cnt = 0
+    cells_inc = 0
+    restricoes = set()
+
+    for ft in grade_layer.getFeatures(QgsFeatureRequest().setFilterRect(bbox_vl)):
+        if not ft.hasGeometry():
+            continue
+        g = QgsGeometry(ft.geometry())
+        if to_utm is not None:
+            g.transform(to_utm)
+        if not g.intersects(p_utm):
+            continue
+        inter = g.intersection(p_utm)
+        inter_area = inter.area()
+        if inter_area <= 0:
+            continue
+        cell_area = max(g.area(), 1e-6)
+        frac = min(1.0, inter_area / cell_area)
+        cells_cnt += 1
+
+        c_pop = (safe_float(ft["pop_res"]) or 0.0) if "pop_res" in fnames else 0.0
+        pop_sum += c_pop * frac
+        pea_sum += ((safe_float(ft["pea_dia"]) or 0.0) if "pea_dia" in fnames else 0.0) * frac
+        pois_sum += (safe_float(ft["pois_cnt"]) or 0.0 if "pois_cnt" in fnames else 0.0) * frac
+        conc_sum += (safe_float(ft["conc_cnt"]) or 0.0 if "conc_cnt" in fnames else 0.0) * frac
+        ensino_sum += (safe_float(ft["ensino_cnt"]) or 0.0 if "ensino_cnt" in fnames else 0.0) * frac
+        saude_sum += (safe_float(ft["saude_cnt"]) or 0.0 if "saude_cnt" in fnames else 0.0) * frac
+        p014_sum += (safe_float(ft["pop_0_14"]) or 0.0 if "pop_0_14" in fnames else 0.0) * frac
+        p1559_sum += (safe_float(ft["pop_15_59"]) or 0.0 if "pop_15_59" in fnames else 0.0) * frac
+        p60_sum += (safe_float(ft["pop_60_mais"]) or 0.0 if "pop_60_mais" in fnames else 0.0) * frac
+        docup_sum += (safe_float(ft["dom_ocup"]) or 0.0 if "dom_ocup" in fnames else 0.0) * frac
+        dtemp_sum += (safe_float(ft["dom_temp"]) or 0.0 if "dom_temp" in fnames else 0.0) * frac
+        dvag_sum += (safe_float(ft["dom_vagos"]) or 0.0 if "dom_vagos" in fnames else 0.0) * frac
+
+        sc_v = safe_float(ft["score_h3"]) if "score_h3" in fnames else None
+        if sc_v is not None:
+            w_score_num += sc_v * inter_area
+            w_score_den += inter_area
+
+        mv = safe_float(ft["massa_renda_mes"]) if "massa_renda_mes" in fnames else None
+        if mv is not None and mv > 0:
+            massa_sum += mv * frac
+            cells_inc += 1
+
+        rv = safe_float(ft["renda_media"]) if "renda_media" in fnames else None
+        if rv is not None and rv > 0:
+            wt = (c_pop * frac) if c_pop > 0 else inter_area
+            w_inc_num += rv * wt
+            w_inc_den += wt
+
+        if "restricao_flag" in fnames and safe_int(ft["restricao_flag"], 0) == 1:
+            rtxt = safe_str(ft["restricao_desc"], "") if "restricao_desc" in fnames else ""
+            for tok in rtxt.split(","):
+                tok_s = tok.strip()
+                if tok_s and tok_s.upper() != "OK":
+                    restricoes.add(tok_s)
+
+    return {
+        "area_ha": round(area_ha, 2),
+        "area_km2": round(area_km2, 3),
+        "cells_count": cells_cnt,
+        "cells_with_income": cells_inc,
+        "pop_res": round(pop_sum, 1),
+        "pea_dia": round(pea_sum, 1),
+        "dens_hab_ha": round(pop_sum / max(area_ha, 1e-6), 2),
+        "score_medio": round(w_score_num / w_score_den, 1) if w_score_den > 0 else 0.0,
+        "renda_media": round(w_inc_num / w_inc_den, 2) if w_inc_den > 0 else None,
+        "massa_renda_mes": round(massa_sum, 2) if cells_inc > 0 else None,
+        "pois_cnt": int(round(pois_sum)),
+        "conc_cnt": int(round(conc_sum)),
+        "ensino_cnt": int(round(ensino_sum)),
+        "saude_cnt": int(round(saude_sum)),
+        "pop_0_14": round(p014_sum, 1),
+        "pop_15_59": round(p1559_sum, 1),
+        "pop_60_mais": round(p60_sum, 1),
+        "dom_ocup": round(docup_sum, 1),
+        "dom_temp": round(dtemp_sum, 1),
+        "dom_vagos": round(dvag_sum, 1),
+        "restricoes": sorted(restricoes),
+    }

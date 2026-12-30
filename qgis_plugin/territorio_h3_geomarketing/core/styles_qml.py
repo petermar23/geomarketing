@@ -390,3 +390,31 @@ def apply_working_candidates_renderer(layer) -> bool:
         layer.setLabelsEnabled(True)
     layer.triggerRepaint()
     return True
+
+
+def apply_exclusivity_renderer(layer) -> bool:
+    """Estilo tracejado vermelho-vinho para Zonas de Exclusividade de Franquia (zero azul)."""
+    if layer is None or not layer.isValid():
+        return False
+    from qgis.core import QgsSingleSymbolRenderer
+
+    sym = _make_fill("#991b1b", 28, "#991b1b", outline_width=0.65, outline_style="dash")
+    layer.setRenderer(QgsSingleSymbolRenderer(sym))
+    if layer.fields().indexFromName("loja_nome") != -1:
+        pal = QgsPalLayerSettings()
+        pal.fieldName = "concat('Exclusividade: ', \"loja_nome\")"
+        pal.isExpression = True
+        pal.enabled = True
+        fmt = QgsTextFormat()
+        fmt.setSize(8.0)
+        fmt.setColor(QColor("#7f1d1d"))
+        buf = QgsTextBufferSettings()
+        buf.setEnabled(True)
+        buf.setSize(0.8)
+        buf.setColor(QColor("#ffffff"))
+        fmt.setBuffer(buf)
+        pal.setFormat(fmt)
+        layer.setLabeling(QgsVectorLayerSimpleLabeling(pal))
+        layer.setLabelsEnabled(True)
+    layer.triggerRepaint()
+    return True

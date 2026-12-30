@@ -334,6 +334,103 @@ class GeoPeterConnector:
         self._municipios_cache[uf_up] = itens
         return list(itens)
 
+    def carregar_camada_restricoes(
+        self,
+        uf: str,
+        epsg_utm: int,
+        bbox_utm,
+        transform_context=None,
+        extra_layer_path: Optional[str] = None,
+    ):
+        """
+        Carrega em memória (EPSG:<epsg_utm>) as restrições Silver POQM `tema_04_restricoes_*`
+        intersectando `bbox_utm` via `setFilterRect` (4 GB RAM), mais camada extra opcional.
+        Retorna QgsVectorLayer MultiPolygon com campo `restricao_tipo` ou None se vazia.
+        """
+        from qgis.core import (
+            QgsCoordinateReferenceSystem,
+            QgsCoordinateTransform,
+            QgsFeature,
+            QgsFeatureRequest,
+            QgsGeometry,
+            QgsProject,
+            QgsVectorLayer,
+        )
+        from ..core.qgis_compat import T_STR, make_field
+
+        uf_up = str(uf).strip().upper()
+        mapa_zona = {31980: "20s", 31981: "21s", 31982: "22s", 31983: "23s"}
+        zona = mapa_zona.get(int(epsg_utm))
+        prep_dir = self.dir_dados / uf_up / "dados_preparados" / "vetor"
+        label_rules = [
+            ("ucs_protecao_integral", "UC Proteção Integral"),
+            ("ucs_uso_sustentavel", "UC Uso Sustentável"),
+            ("ucs_mosaico", "UC Mosaico"),
+            ("terras_indigenas", "Terra Indígena"),
+            ("banhados_protegidos", "Banhado Protegido"),
+            ("uso_restrito_pantanal", "Uso Restrito Pantanal"),
+            ("quilombolas", "Território Quilombola"),
+            ("rppn", "RPPN"),
+        ]
+        sources = []
+        if zona and prep_dir.exists():
+            for key, label in label_rules:
+                cand = prep_dir / f"tema_04_restricoes_{key}_utm{zona}.gpkg"
+                if cand.exists():
+                    sources.append((cand, label))
+        if extra_layer_path:
+            ep = Path(extra_layer_path)
+            if ep.exists():
+                sources.append((ep, "Restrição Usuário"))
+
+        if not sources:
+            return None
+
+        tctx = transform_context if transform_context is not None else QgsProject.instance().transformContext()
+        utm_crs = QgsCoordinateReferenceSystem(f"EPSG:{int(epsg_utm)}")
+        out_vl = QgsVectorLayer(f"MultiPolygon?crs=EPSG:{int(epsg_utm)}", f"restricoes_{uf_up.lower()}", "memory")
+        pr = out_vl.dataProvider()
+        pr.addAttributes([make_field("restricao_tipo", T_STR)])
+        out_vl.updateFields()
+
+        feats_out = []
+        for path_obj, label in sources:
+            vl_s = QgsVectorLayer(str(path_obj), path_obj.stem, "ogr")
+            if not vl_s.isValid():
+                vl_s = None
+                continue
+            try:
+                src_crs = vl_s.crs()
+                xform = QgsCoordinateTransform(src_crs, utm_crs, tctx) if src_crs != utm_crs else None
+                bbox_src = (
+                    QgsCoordinateTransform(utm_crs, src_crs, tctx).transformBoundingBox(bbox_utm)
+                    if src_crs != utm_crs
+                    else bbox_utm
+                )
+                req = QgsFeatureRequest().setFilterRect(bbox_src)
+                for ft in vl_s.getFeatures(req):
+                    if not ft.hasGeometry():
+                        continue
+                    g = QgsGeometry(ft.geometry())
+                    if xform is not None:
+                        g.transform(xform)
+                    g = g.makeValid()
+                    if g.isEmpty():
+                        continue
+                    g.convertToMultiType()
+                    nf = QgsFeature(out_vl.fields())
+                    nf.setGeometry(g)
+                    nf.setAttribute("restricao_tipo", label)
+                    feats_out.append(nf)
+            finally:
+                vl_s = None
+
+        if not feats_out:
+            return None
+        pr.addFeatures(feats_out)
+        out_vl.updateExtents()
+        return out_vl
+
     def preparar_contexto_municipio(
         self,
         uf: str,
@@ -342,6 +439,7 @@ class GeoPeterConnector:
         apenas_urbana: bool = True,
         transform_context=None,
         dir_saida_override: Optional[Path] = None,
+        extra_restrictions_path: Optional[str] = None,
     ) -> Dict[str, object]:
         """
         Prepara em modo somente leitura todas as camadas necessárias para rodar o Estágio 1
@@ -592,6 +690,15 @@ class GeoPeterConnector:
         # 6. Malha viária disponível (recortada municipal ou Silver R-Tree estadual)
         malha_viaria_path = camadas.get("malha_viaria_municipio") or camadas.get("osm_roads_silver")
 
+        # 6b. Restrições ambientais/legais Silver POQM (tema_04_restricoes_*) + camada extra opcional
+        restricoes_layer = self.carregar_camada_restricoes(
+            uf=uf_up,
+            epsg_utm=epsg_utm,
+            bbox_utm=lim_geom.boundingBox(),
+            transform_context=tctx,
+            extra_layer_path=extra_restrictions_path,
+        )
+
         # 7. Diretório de saída seguro e isolado
         if dir_saida_override is not None:
             dir_saida = Path(dir_saida_override).resolve()
@@ -616,6 +723,7 @@ class GeoPeterConnector:
             "campo_renda": "renda_media" if has_income_final else "",
             "has_income": has_income_final,
             "malha_viaria_path": str(malha_viaria_path) if malha_viaria_path else None,
+            "restricoes_layer": restricoes_layer,
             "dir_saida": str(dir_saida),
             "setores_count": len(setores_rows),
             "pois_count": int(pois_layer.featureCount()) if pois_layer is not None else 0,

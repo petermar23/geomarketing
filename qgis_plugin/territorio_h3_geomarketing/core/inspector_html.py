@@ -187,6 +187,15 @@ def _render_breakdown(data: Dict[str, object], comp_mode_idx: int) -> str:
         ("POIs & Endereços (CNEFE)", float(data.get("sc_pois") or 0.0)),
         (comp_lbl, float(data.get("sc_comp") or 0.0)),
     ]
+    sc_acess = data.get("sc_acess")
+    if sc_acess is not None:
+        dist_v = data.get("dist_via_m")
+        ac_lbl = (
+            f"Acessibilidade Viária ({format_int_br(float(dist_v))} m da via)"
+            if dist_v is not None
+            else "Acessibilidade Viária"
+        )
+        bars.append((ac_lbl, float(sc_acess)))
     return _section_title("Decomposição do Score") + "".join(_progress_bar(lbl, val) for lbl, val in bars)
 
 
@@ -347,6 +356,18 @@ def _render_alerts(data: Dict[str, object], ticket_medio: float, include_canniba
         )
 
     if include_cannibalization:
+        if int(data.get("conflito_excl") or 0) == 1:
+            loja = str(data.get("loja_conflito") or "Loja própria")
+            dist_p = data.get("dist_loja_prox_m")
+            raio_e = data.get("exclusivity_radius_m")
+            d_txt = f"{format_int_br(float(dist_p))} m" if dist_p is not None else "—"
+            r_txt = f"{format_int_br(float(raio_e))} m" if raio_e else "contratual"
+            out.append(
+                _alert_box(
+                    f"Conflito de Exclusividade: ponto a {d_txt} de '{loja}' (dentro do raio {r_txt}).",
+                    severe=True,
+                )
+            )
         canib = float(data.get("canibalizacao_pct") or 0.0)
         if canib >= 30.0:
             out.append(
@@ -362,6 +383,20 @@ def _render_alerts(data: Dict[str, object], ticket_medio: float, include_canniba
                     severe=False,
                 )
             )
+
+    if int(data.get("restricao_flag") or 0) == 1:
+        rdesc = str(data.get("restricao_desc") or "Área com restrição territorial")
+        out.append(_alert_box(f"Restrição territorial / legal detectada: {rdesc}.", severe=True))
+
+    ensino = int(data.get("ensino_cnt") or 0)
+    saude = int(data.get("saude_cnt") or 0)
+    if ensino > 0 or saude > 0:
+        out.append(
+            _alert_box(
+                f"Equipamentos sensíveis na célula: {ensino} ensino, {saude} saúde — conferir restrições de vizinhança.",
+                severe=False,
+            )
+        )
     return "".join(out)
 
 
@@ -629,3 +664,84 @@ def render_candidate_inspector_html(
 
     four_ps = _render_four_ps(cand, eff_ticket)
     return _wrap_doc(header + badges + actions + surr_html + alerts + breakdown + demog + rings_html + huff_html + four_ps)
+
+
+def render_polygon_analysis_html(
+    poly_stats: Dict[str, object],
+    stage1_ctx: Dict[str, object],
+) -> str:
+    """Relatório executivo instantâneo para um Polígono Livre desenhado no mapa."""
+    mun = f"{stage1_ctx.get('nome_municipio', '')}/{stage1_ctx.get('uf', '')}".strip("/")
+    area_ha = float(poly_stats.get("area_ha") or 0.0)
+    area_km2 = float(poly_stats.get("area_km2") or 0.0)
+    cells = int(poly_stats.get("cells_count") or 0)
+    cells_inc = int(poly_stats.get("cells_with_income") or 0)
+    pop = float(poly_stats.get("pop_res") or 0.0)
+    pea = float(poly_stats.get("pea_dia") or 0.0)
+    dens = float(poly_stats.get("dens_hab_ha") or 0.0)
+    renda_raw = poly_stats.get("renda_media")
+    massa_raw = poly_stats.get("massa_renda_mes")
+    pois = int(poly_stats.get("pois_cnt") or 0)
+    conc = int(poly_stats.get("conc_cnt") or 0)
+    ensino = int(poly_stats.get("ensino_cnt") or 0)
+    saude = int(poly_stats.get("saude_cnt") or 0)
+    restricoes = poly_stats.get("restricoes") or []
+
+    header = _render_header_badge(
+        eyebrow=f"Polígono Livre · {mun}",
+        title=f"Área Analisada: {format_float_br(area_ha, 1)} ha",
+        subtitle=f"{format_float_br(area_km2, 2)} km² · {cells} células ({cells_inc} c/ renda real)",
+        score=float(poly_stats.get("score_medio") or 0.0),
+    )
+
+    alerts = ""
+    if restricoes:
+        alerts += _alert_box(
+            f"Restrições interceptadas no polígono: {', '.join(str(r) for r in restricoes)}.",
+            severe=True,
+        )
+    if ensino > 0 or saude > 0:
+        alerts += _alert_box(
+            f"Equipamentos sensíveis na área: {ensino} ensino · {saude} saúde.",
+            severe=False,
+        )
+
+    kpis = (
+        _section_title("Resumo Agregado (ponderado por área)")
+        + f"<table width='100%' cellpadding='5' cellspacing='2' style='font-size:10px;'>"
+        f"<tr>"
+        f"<td width='50%' bgcolor='{_C_BG}' style='border:1px solid {_C_BORDER};'>"
+        f"<span style='font-size:9px;color:{_C_LIGHT};'>Pop. Residente</span><br>"
+        f"<b style='font-size:13px;'>{format_int_br(pop)}</b><br>"
+        f"<span style='font-size:9px;color:{_C_MUTED};'>{format_float_br(dens, 1)} hab/ha</span></td>"
+        f"<td width='50%' bgcolor='{_C_BG}' style='border:1px solid {_C_BORDER};'>"
+        f"<span style='font-size:9px;color:{_C_LIGHT};'>PEA-Dia (fluxo)</span><br>"
+        f"<b style='font-size:13px;'>{format_int_br(pea)}</b><br>"
+        f"<span style='font-size:9px;color:{_C_MUTED};'>{pois} POIs · {conc} conc.</span></td>"
+        f"</tr><tr>"
+        f"<td width='50%' bgcolor='{_C_BG}' style='border:1px solid {_C_BORDER};'>"
+        f"<span style='font-size:9px;color:{_C_LIGHT};'>Massa de Renda / Mês</span><br>"
+        f"<b style='font-size:11px;color:{_C_ACCENT_DARK};'>{html.escape(_fmt_massa_renda(massa_raw))}</b></td>"
+        f"<td width='50%' bgcolor='{_C_BG}' style='border:1px solid {_C_BORDER};'>"
+        f"<span style='font-size:9px;color:{_C_LIGHT};'>Renda Média Pond.</span><br>"
+        f"<b style='font-size:11px;'>{html.escape(_fmt_income(renda_raw, '/mês'))}</b></td>"
+        f"</tr></table>"
+    )
+
+    p014 = float(poly_stats.get("pop_0_14") or 0.0)
+    p1559 = float(poly_stats.get("pop_15_59") or 0.0)
+    p60 = float(poly_stats.get("pop_60_mais") or 0.0)
+    d_ocup = float(poly_stats.get("dom_ocup") or 0.0)
+    d_temp = float(poly_stats.get("dom_temp") or 0.0)
+    d_vagos = float(poly_stats.get("dom_vagos") or 0.0)
+    detail = (
+        _section_title("Perfil Etário & Domicílios na Área")
+        + f"<table width='100%' cellpadding='2' cellspacing='0' style='font-size:10px;'>"
+        f"<tr><td style='color:{_C_LIGHT};'>Faixas etárias:</td>"
+        f"<td align='right'>0–14: <b>{format_int_br(p014)}</b> · 15–59: <b>{format_int_br(p1559)}</b> · 60+: <b>{format_int_br(p60)}</b></td></tr>"
+        f"<tr><td style='color:{_C_LIGHT};'>Domicílios:</td>"
+        f"<td align='right'>Ocup.: <b>{format_int_br(d_ocup)}</b> · Temp.: <b>{format_int_br(d_temp)}</b> · Vagos: <b>{format_int_br(d_vagos)}</b></td></tr>"
+        f"</table>"
+    )
+
+    return _wrap_doc(header + alerts + kpis + detail)

@@ -52,6 +52,8 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
     FIELD_INCOME = "FIELD_INCOME"
     INPUT_POIS = "INPUT_POIS"
     INPUT_COMPETITORS = "INPUT_COMPETITORS"
+    INPUT_ROADS = "INPUT_ROADS"
+    INPUT_RESTRICTIONS = "INPUT_RESTRICTIONS"
     H3_RESOLUTION = "H3_RESOLUTION"
     SOCIO_CRITERION = "SOCIO_CRITERION"
     TARGET_MIN_INCOME = "TARGET_MIN_INCOME"
@@ -132,6 +134,22 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
                 self.INPUT_COMPETITORS,
                 self.tr("Concorrentes — Geocompetição (CNEFE/OSM/Cadastro)"),
                 [QgsProcessing.TypeVectorPoint],
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterFeatureSource(
+                self.INPUT_ROADS,
+                self.tr("Vias Arteriais / Centralidade OSM (5º critério Acessibilidade, opcional)"),
+                [QgsProcessing.TypeVectorLine],
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterFeatureSource(
+                self.INPUT_RESTRICTIONS,
+                self.tr("Restrições Territoriais / Fatores Bloqueantes (opcional)"),
+                [QgsProcessing.TypeVectorPolygon],
                 optional=True,
             )
         )
@@ -322,6 +340,8 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
         income_field = self.parameterAsString(parameters, self.FIELD_INCOME, context)
         pois_source = self.parameterAsSource(parameters, self.INPUT_POIS, context)
         comp_source = self.parameterAsSource(parameters, self.INPUT_COMPETITORS, context)
+        roads_source = self.parameterAsSource(parameters, self.INPUT_ROADS, context)
+        restrictions_source = self.parameterAsSource(parameters, self.INPUT_RESTRICTIONS, context)
         res_idx = self.parameterAsEnum(parameters, self.H3_RESOLUTION, context)
         criterion_idx = self.parameterAsEnum(parameters, self.SOCIO_CRITERION, context)
         min_inc = self.parameterAsDouble(parameters, self.TARGET_MIN_INCOME, context)
@@ -413,12 +433,15 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
             census_idx.addFeature(f_clone)
             census_feats[feat.id()] = (g, area, pop_val, inc_val, demog_extra)
 
-        # Indexa POIs e Concorrentes com pré-filtro bbox (4 GB RAM)
-        def _index_points(src):
+        # Indexa POIs (lendo cod_especie quando existir p/ Ensino=4 e Saúde=5) e Concorrentes
+        def _index_points(src, read_especie: bool = False):
             if src is None:
-                return None, {}
+                return None, {}, {}
             idx = QgsSpatialIndex()
             pts = {}
+            esp_map = {}
+            src_cols = set(src.fields().names())
+            has_esp = read_especie and ("cod_especie" in src_cols)
             xform = (
                 QgsCoordinateTransform(src.sourceCrs(), work_crs, tctx)
                 if src.sourceCrs() != work_crs
@@ -434,10 +457,91 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
                 f_clone.setGeometry(g)
                 idx.addFeature(f_clone)
                 pts[feat.id()] = g
-            return idx, pts
+                if has_esp:
+                    ev = safe_float(feat["cod_especie"])
+                    esp_map[feat.id()] = int(round(ev)) if ev is not None else 0
+            return idx, pts, esp_map
 
-        pois_idx, pois_geoms = _index_points(pois_source)
-        comp_idx, comp_geoms = _index_points(comp_source)
+        pois_idx, pois_geoms, pois_especies = _index_points(pois_source, read_especie=True)
+        comp_idx, comp_geoms, _ = _index_points(comp_source, read_especie=False)
+
+        # Indexa Vias Arteriais / Centralidade (5º critério Acessibilidade — opcional, 4 GB RAM)
+        roads_idx = None
+        roads_geoms = {}
+        if roads_source is not None:
+            arterial_classes = {
+                "motorway", "motorway_link",
+                "trunk", "trunk_link",
+                "primary", "primary_link",
+                "secondary", "secondary_link",
+                "tertiary", "tertiary_link",
+            }
+            r_cols = set(roads_source.fields().names())
+            cls_col = "fclass" if "fclass" in r_cols else ("highway" if "highway" in r_cols else None)
+            xform_r = (
+                QgsCoordinateTransform(roads_source.sourceCrs(), work_crs, tctx)
+                if roads_source.sourceCrs() != work_crs
+                else None
+            )
+            raw_roads = []
+            art_roads = []
+            for rf in roads_source.getFeatures(_request_for_source(roads_source)):
+                if not rf.hasGeometry():
+                    continue
+                rg = QgsGeometry(rf.geometry())
+                if xform_r is not None:
+                    rg.transform(xform_r)
+                raw_roads.append((rf.id(), rg))
+                if cls_col is not None:
+                    cval = str(rf[cls_col] or "").strip().lower()
+                    if cval in arterial_classes:
+                        art_roads.append((rf.id(), rg))
+            chosen_roads = art_roads if art_roads else raw_roads
+            if chosen_roads:
+                roads_idx = QgsSpatialIndex()
+                for rid, rg in chosen_roads:
+                    f_clone = QgsFeature(rid)
+                    f_clone.setGeometry(rg)
+                    roads_idx.addFeature(f_clone)
+                    roads_geoms[rid] = rg
+                feedback.pushInfo(
+                    f"Acessibilidade viária ativa: {len(chosen_roads)} trechos indexados "
+                    f"({'arteriais' if art_roads else 'todos'})."
+                )
+
+        # Indexa Restrições Ambientais / Fatores Bloqueantes (opcional)
+        restr_idx = None
+        restr_geoms = {}
+        restr_labels = {}
+        if restrictions_source is not None:
+            res_cols = set(restrictions_source.fields().names())
+            lbl_col = (
+                "restricao_tipo" if "restricao_tipo" in res_cols
+                else ("nome" if "nome" in res_cols else None)
+            )
+            xform_rs = (
+                QgsCoordinateTransform(restrictions_source.sourceCrs(), work_crs, tctx)
+                if restrictions_source.sourceCrs() != work_crs
+                else None
+            )
+            r_idx_tmp = QgsSpatialIndex()
+            for rf in restrictions_source.getFeatures(_request_for_source(restrictions_source)):
+                if not rf.hasGeometry():
+                    continue
+                rg = QgsGeometry(rf.geometry())
+                if xform_rs is not None:
+                    rg.transform(xform_rs)
+                if rg.isEmpty():
+                    continue
+                f_clone = QgsFeature(rf.id())
+                f_clone.setGeometry(rg)
+                r_idx_tmp.addFeature(f_clone)
+                restr_geoms[rf.id()] = rg
+                lbl_val = str(rf[lbl_col] or "").strip() if lbl_col is not None else ""
+                restr_labels[rf.id()] = lbl_val if lbl_val else "Restrição Territorial"
+            if restr_geoms:
+                restr_idx = r_idx_tmp
+                feedback.pushInfo(f"Restrições territoriais ativas: {len(restr_geoms)} polígonos indexados.")
 
         fields = QgsFields()
         fields.append(make_field("h3_id", T_STR))
@@ -459,6 +563,11 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
         fields.append(make_field("perfil_dom", T_STR))
         fields.append(make_field("pois_cnt", T_INT))
         fields.append(make_field("conc_cnt", T_INT))
+        fields.append(make_field("ensino_cnt", T_INT))
+        fields.append(make_field("saude_cnt", T_INT))
+        fields.append(make_field("dist_via_m", T_DBL))
+        fields.append(make_field("restricao_flag", T_INT))
+        fields.append(make_field("restricao_desc", T_STR))
         fields.append(make_field("classe_abep", T_STR))
         fields.append(make_field("classe_fgv", T_STR))
         fields.append(make_field("criterio_ativo", T_STR))
@@ -549,16 +658,39 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
             avg_mediana = (weighted_med_num / weighted_med_den) if weighted_med_den > 0 else None
 
             pois_cnt = 0
+            ensino_cnt = 0
+            saude_cnt = 0
             if pois_idx is not None:
                 for pid in pois_idx.intersects(bbox):
                     if hex_geom.intersects(pois_geoms[pid]):
                         pois_cnt += 1
+                        esp = pois_especies.get(pid, 0)
+                        if esp == 4:
+                            ensino_cnt += 1
+                        elif esp == 5:
+                            saude_cnt += 1
 
             conc_cnt = 0
             if comp_idx is not None:
                 for pid in comp_idx.intersects(bbox):
                     if hex_geom.intersects(comp_geoms[pid]):
                         conc_cnt += 1
+
+            dist_via_m = None
+            if roads_idx is not None:
+                c_pt = hex_geom.centroid().asPoint()
+                c_geom = QgsGeometry.fromPointXY(c_pt)
+                nn_ids = roads_idx.nearestNeighbor(c_pt, 5)
+                if nn_ids:
+                    dist_via_m = round(min(c_geom.distance(roads_geoms[rid]) for rid in nn_ids), 1)
+
+            restr_tipos = set()
+            if restr_idx is not None:
+                for rid in restr_idx.intersects(bbox):
+                    if hex_geom.intersects(restr_geoms[rid]):
+                        restr_tipos.add(restr_labels[rid])
+            restr_flag = 1 if restr_tipos else 0
+            restr_desc = ", ".join(sorted(restr_tipos)) if restr_tipos else "OK"
 
             pea_dia = compute_pea_dia(pop_sum, pois_cnt)
             area_hex_ha = max(hex_geom.area() / 10000.0, 1e-6)
@@ -639,6 +771,11 @@ class GradeGeodemandaAlgorithm(QgsProcessingAlgorithm):
             out_feat.setAttribute("perfil_dom", perfil_dom)
             out_feat.setAttribute("pois_cnt", pois_cnt)
             out_feat.setAttribute("conc_cnt", conc_cnt)
+            out_feat.setAttribute("ensino_cnt", ensino_cnt)
+            out_feat.setAttribute("saude_cnt", saude_cnt)
+            out_feat.setAttribute("dist_via_m", dist_via_m)
+            out_feat.setAttribute("restricao_flag", restr_flag)
+            out_feat.setAttribute("restricao_desc", restr_desc)
             out_feat.setAttribute("classe_abep", cl_abep)
             out_feat.setAttribute("classe_fgv", cl_fgv)
             out_feat.setAttribute("criterio_ativo", criterion_code)

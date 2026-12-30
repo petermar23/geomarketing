@@ -24,7 +24,7 @@ from urllib.parse import parse_qs
 import webbrowser
 
 from qgis.PyQt.QtCore import Qt, QThread, QUrl, pyqtSignal
-from qgis.PyQt.QtGui import QDesktopServices
+from qgis.PyQt.QtGui import QColor, QDesktopServices
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -65,18 +65,21 @@ from qgis.core import (
     QgsRectangle,
     QgsVectorFileWriter,
     QgsVectorLayer,
+    QgsWkbTypes,
 )
-from qgis.gui import QgsFieldComboBox, QgsMapLayerComboBox, QgsMapToolEmitPoint
+from qgis.gui import QgsFieldComboBox, QgsMapLayerComboBox, QgsMapTool, QgsMapToolEmitPoint, QgsRubberBand
 
 from ..core.inspector_html import (
     render_candidate_inspector_html,
     render_cell_inspector_html,
     render_municipality_overview_html,
+    render_polygon_analysis_html,
 )
 from ..core.math_models import calculate_ahp_weights
 from ..core.qgis_compat import T_STR, make_field, safe_float, safe_int, safe_str
 from ..core.report_builder import build_google_maps_url, build_street_view_url
 from ..core.study_runner import (
+    aggregate_polygon_on_grade,
     export_field_itinerary,
     load_results_into_project,
     run_stage1_macro,
@@ -114,6 +117,52 @@ _SINGLE_SELECT = getattr(getattr(QAbstractItemView, "SelectionMode", QAbstractIt
 _NO_EDIT = getattr(getattr(QAbstractItemView, "EditTrigger", QAbstractItemView), "NoEditTriggers", QAbstractItemView.NoEditTriggers)
 _HEADER_STRETCH = getattr(getattr(QHeaderView, "ResizeMode", QHeaderView), "Stretch", QHeaderView.Stretch)
 _HEADER_RESIZE_CONTENTS = getattr(getattr(QHeaderView, "ResizeMode", QHeaderView), "ResizeToContents", QHeaderView.ResizeToContents)
+_LEFT_BTN = getattr(getattr(Qt, "MouseButton", Qt), "LeftButton", Qt.LeftButton)
+_RIGHT_BTN = getattr(getattr(Qt, "MouseButton", Qt), "RightButton", Qt.RightButton)
+_KEY_ESC = getattr(getattr(Qt, "Key", Qt), "Key_Escape", Qt.Key_Escape)
+
+
+class _PolygonDrawMapTool(QgsMapTool):
+    """Ferramenta leve de Polígono Livre (esq. adiciona vértice, dir. fecha e calcula, Esc limpa)."""
+
+    polygonFinished = pyqtSignal(object, object)
+
+    def __init__(self, canvas):
+        super().__init__(canvas)
+        self.canvas = canvas
+        self._points: List[QgsPointXY] = []
+        self._rb = QgsRubberBand(canvas, QgsWkbTypes.PolygonGeometry)
+        self._rb.setColor(QColor(21, 128, 61, 55))
+        self._rb.setStrokeColor(QColor(21, 128, 61, 220))
+        self._rb.setWidth(2)
+
+    def canvasReleaseEvent(self, event):
+        if event.button() == _LEFT_BTN:
+            pt = self.toMapCoordinates(event.pos())
+            self._points.append(pt)
+            self._rb.addPoint(pt, True)
+            self._rb.show()
+        elif event.button() == _RIGHT_BTN:
+            if len(self._points) >= 3:
+                ring = list(self._points) + [self._points[0]]
+                geom = QgsGeometry.fromPolygonXY([ring])
+                crs = self.canvas.mapSettings().destinationCrs()
+                self.reset()
+                self.polygonFinished.emit(geom, crs)
+            else:
+                self.reset()
+
+    def keyPressEvent(self, event):
+        if event.key() == _KEY_ESC:
+            self.reset()
+
+    def reset(self):
+        self._points.clear()
+        self._rb.reset(QgsWkbTypes.PolygonGeometry)
+
+    def deactivate(self):
+        self.reset()
+        super().deactivate()
 
 
 # Textos em linguagem simples e parâmetros sugeridos por perfil de negócio (alinhado ao WebApp)
@@ -281,6 +330,7 @@ class TerritorioH3DockWidget(QDockWidget):
         self._cand_counter = 0
         self._map_tool = None
         self._inspect_tool = None
+        self._poly_tool = None
         self._prev_map_tool = None
         self._syncing_tools = False
         self._worker = None
@@ -616,6 +666,25 @@ class TerritorioH3DockWidget(QDockWidget):
         self.sp_ws_min.setRange(0.0, 100.0)
         self.sp_ws_min.setValue(65.0)
         fb_ws.addRow("Score mín. Branca:", self.sp_ws_min)
+
+        self.cb_roads = QgsMapLayerComboBox()
+        self.cb_roads.setFilters(QgsMapLayerProxyModel.LineLayer)
+        self.cb_roads.setAllowEmptyLayer(True)
+        self.cb_roads.setToolTip("Opcional: automático em SP via OSM Silver; em MS use camada própria de vias/centralidade.")
+        fb_ws.addRow("Vias/Centralidade:", self.cb_roads)
+
+        self.sp_w_access = QDoubleSpinBox()
+        self.sp_w_access.setRange(0.0, 50.0)
+        self.sp_w_access.setSingleStep(1.0)
+        self.sp_w_access.setSuffix(" %")
+        self.sp_w_access.setValue(10.0)
+        fb_ws.addRow("Peso Acessib.:", self.sp_w_access)
+
+        self.cb_restrictions = QgsMapLayerComboBox()
+        self.cb_restrictions.setFilters(QgsMapLayerProxyModel.PolygonLayer)
+        self.cb_restrictions.setAllowEmptyLayer(True)
+        self.cb_restrictions.setToolTip("Opcional: soma-se às restrições Silver tema_04 de MS/SP.")
+        fb_ws.addRow("Restrição extra:", self.cb_restrictions)
         vb.addLayout(fb_ws)
         lay.addWidget(gb_b)
 
@@ -637,6 +706,14 @@ class TerritorioH3DockWidget(QDockWidget):
         self.cb_store_rev.setAllowEmptyFieldName(True)
         self.cb_stores.layerChanged.connect(self.cb_store_rev.setLayer)
         fc.addRow("Campo fat. (OLS):", self.cb_store_rev)
+
+        self.sp_exclusivity_m = QDoubleSpinBox()
+        self.sp_exclusivity_m.setRange(0.0, 10000.0)
+        self.sp_exclusivity_m.setSingleStep(100.0)
+        self.sp_exclusivity_m.setSuffix(" m")
+        self.sp_exclusivity_m.setValue(0.0)
+        self.sp_exclusivity_m.setToolTip("Raio contratual de exclusividade de franquia sobre lojas próprias (0 = desativado).")
+        fc.addRow("Exclusiv. Franquia:", self.sp_exclusivity_m)
 
         self.cb_comps = QgsMapLayerComboBox()
         self.cb_comps.setFilters(QgsMapLayerProxyModel.PointLayer)
@@ -745,10 +822,17 @@ class TerritorioH3DockWidget(QDockWidget):
         self.btn_inspect_tab3.toggled.connect(self._toggle_inspect_tool)
         row_top.addWidget(self.btn_inspect_tab3)
 
-        self.btn_overview = QPushButton("Resumo Cidade")
+        self.btn_overview = QPushButton("Resumo")
         self.btn_overview.setEnabled(False)
         self.btn_overview.clicked.connect(self._show_municipality_overview)
         row_top.addWidget(self.btn_overview)
+
+        self.btn_poly_tool = QPushButton("Polígono Livre")
+        self.btn_poly_tool.setCheckable(True)
+        self.btn_poly_tool.setEnabled(False)
+        self.btn_poly_tool.setToolTip("Clique esq. adiciona vértices no mapa; clique dir. fecha e calcula a área.")
+        self.btn_poly_tool.toggled.connect(self._toggle_poly_tool)
+        row_top.addWidget(self.btn_poly_tool)
 
         self.btn_open_html = QPushButton("HTML")
         self.btn_open_html.setToolTip("Abrir relatório executivo completo no navegador")
@@ -1015,9 +1099,13 @@ class TerritorioH3DockWidget(QDockWidget):
             try:
                 self.btn_inspect_guided.setChecked(False)
                 self.btn_inspect_tab3.setChecked(False)
+                self.btn_poly_tool.setChecked(False)
             finally:
                 self._syncing_tools = False
             self._inspect_tool = None
+            if self._poly_tool is not None:
+                self._poly_tool.reset()
+                self._poly_tool = None
             if self._prev_map_tool is None:
                 cur_tool = canvas.mapTool()
                 if cur_tool is not self._map_tool:
@@ -1030,7 +1118,7 @@ class TerritorioH3DockWidget(QDockWidget):
             canvas.setMapTool(self._map_tool)
             self._log("Clique no mapa do QGIS para marcar pontos candidatos.")
         else:
-            if self._prev_map_tool is not None and not self.btn_inspect_tab3.isChecked():
+            if self._prev_map_tool is not None and not self.btn_inspect_tab3.isChecked() and not self.btn_poly_tool.isChecked():
                 canvas.setMapTool(self._prev_map_tool)
                 self._prev_map_tool = None
             self._map_tool = None
@@ -1051,14 +1139,20 @@ class TerritorioH3DockWidget(QDockWidget):
         try:
             self.btn_inspect_guided.setChecked(checked)
             self.btn_inspect_tab3.setChecked(checked)
-            if checked and self.btn_pick.isChecked():
-                self.btn_pick.setChecked(False)
+            if checked:
+                if self.btn_pick.isChecked():
+                    self.btn_pick.setChecked(False)
+                if self.btn_poly_tool.isChecked():
+                    self.btn_poly_tool.setChecked(False)
         finally:
             self._syncing_tools = False
 
         canvas = self.iface.mapCanvas()
         if checked:
             self._map_tool = None
+            if self._poly_tool is not None:
+                self._poly_tool.reset()
+                self._poly_tool = None
             if self._prev_map_tool is None:
                 cur_tool = canvas.mapTool()
                 if cur_tool is not self._inspect_tool:
@@ -1070,10 +1164,70 @@ class TerritorioH3DockWidget(QDockWidget):
             canvas.setMapTool(self._inspect_tool)
             self._log("Modo Inspetor ativo: clique em qualquer hexágono do mapa.")
         else:
-            if self._prev_map_tool is not None and not self.btn_pick.isChecked():
+            if self._prev_map_tool is not None and not self.btn_pick.isChecked() and not self.btn_poly_tool.isChecked():
                 canvas.setMapTool(self._prev_map_tool)
                 self._prev_map_tool = None
             self._inspect_tool = None
+
+    def _toggle_poly_tool(self, checked: bool):
+        if self._syncing_tools:
+            return
+        if checked and not self._grade_layer_id:
+            self._syncing_tools = True
+            try:
+                self.btn_poly_tool.setChecked(False)
+            finally:
+                self._syncing_tools = False
+            return
+
+        canvas = self.iface.mapCanvas()
+        if checked:
+            self._syncing_tools = True
+            try:
+                if self.btn_pick.isChecked():
+                    self.btn_pick.setChecked(False)
+                self.btn_inspect_guided.setChecked(False)
+                self.btn_inspect_tab3.setChecked(False)
+            finally:
+                self._syncing_tools = False
+            self._map_tool = None
+            self._inspect_tool = None
+            if self._prev_map_tool is None:
+                cur_tool = canvas.mapTool()
+                if cur_tool is not self._poly_tool:
+                    self._prev_map_tool = cur_tool
+            self._poly_tool = _PolygonDrawMapTool(canvas)
+            self._poly_tool.polygonFinished.connect(self._on_polygon_drawn)
+            canvas.setMapTool(self._poly_tool)
+            self._log("Polígono Livre ativo: clique esq. para vértices, clique dir. para calcular.")
+        else:
+            if self._poly_tool is not None:
+                self._poly_tool.reset()
+                self._poly_tool = None
+            if self._prev_map_tool is not None and not self.btn_pick.isChecked() and not self.btn_inspect_tab3.isChecked():
+                canvas.setMapTool(self._prev_map_tool)
+                self._prev_map_tool = None
+
+    def _on_polygon_drawn(self, geom: QgsGeometry, src_crs: QgsCoordinateReferenceSystem):
+        if not self._grade_layer_id or not self._stage1_ctx:
+            return
+        vl = QgsProject.instance().mapLayer(self._grade_layer_id)
+        if vl is None or not vl.isValid():
+            return
+        stats = aggregate_polygon_on_grade(
+            grade_layer=vl,
+            poly_geom=geom,
+            poly_crs=src_crs,
+            epsg_utm=int(self._stage1_ctx.get("epsg_utm") or 31981),
+            transform_context=QgsProject.instance().transformContext(),
+        )
+        self._clear_inspected_coords()
+        self.browser_report.setHtml(render_polygon_analysis_html(stats, self._stage1_ctx))
+        self.tabs.setCurrentIndex(2)
+        self._log(
+            f"Polígono Livre analisado: {stats['area_ha']:.1f} ha | "
+            f"{stats['pop_res']:.0f} hab | {stats['cells_count']} células."
+        )
 
     def _on_toggle_log(self, checked: bool):
         self.txt_log.setVisible(checked)
@@ -1097,6 +1251,12 @@ class TerritorioH3DockWidget(QDockWidget):
             "sc_renda": (safe_float(feat["sc_renda"]) or 0.0) if "sc_renda" in fnames else 0.0,
             "sc_pois": (safe_float(feat["sc_pois"]) or 0.0) if "sc_pois" in fnames else 0.0,
             "sc_comp": (safe_float(feat["sc_comp"]) or 0.0) if "sc_comp" in fnames else 0.0,
+            "sc_acess": safe_float(feat["sc_acess"]) if "sc_acess" in fnames else None,
+            "dist_via_m": safe_float(feat["dist_via_m"]) if "dist_via_m" in fnames else None,
+            "ensino_cnt": safe_int(feat["ensino_cnt"], 0) if "ensino_cnt" in fnames else 0,
+            "saude_cnt": safe_int(feat["saude_cnt"], 0) if "saude_cnt" in fnames else 0,
+            "restricao_flag": safe_int(feat["restricao_flag"], 0) if "restricao_flag" in fnames else 0,
+            "restricao_desc": safe_str(feat["restricao_desc"], "OK") if "restricao_desc" in fnames else "OK",
             "pop_res": (safe_float(feat["pop_res"]) or 0.0) if "pop_res" in fnames else 0.0,
             "pea_dia": (safe_float(feat["pea_dia"]) or 0.0) if "pea_dia" in fnames else 0.0,
             "dens_hab_ha": safe_float(feat["dens_hab_ha"]) if "dens_hab_ha" in fnames else None,
@@ -1484,6 +1644,8 @@ class TerritorioH3DockWidget(QDockWidget):
         tmp_dir = Path(self.connector.dir_dados) / uf / "dados_processados" / "geomarketing" / "_tmp_inputs"
         stores_path = _snapshot_layer_to_gpkg(self.cb_stores.currentLayer(), tmp_dir / "lojas_snapshot.gpkg")
         comp_path = _snapshot_layer_to_gpkg(self.cb_comps.currentLayer(), tmp_dir / "conc_snapshot.gpkg")
+        roads_path = _snapshot_layer_to_gpkg(self.cb_roads.currentLayer(), tmp_dir / "vias_snapshot.gpkg")
+        restr_path = _snapshot_layer_to_gpkg(self.cb_restrictions.currentLayer(), tmp_dir / "restr_snapshot.gpkg")
 
         preset_idx = self.cb_preset.currentIndex() if self.chk_use_preset_weights.isChecked() else 0
 
@@ -1515,6 +1677,9 @@ class TerritorioH3DockWidget(QDockWidget):
                 self.sp_w_pois.value(),
                 self.sp_w_comp.value(),
             ),
+            "w_access": self.sp_w_access.value(),
+            "roads_source": roads_path,
+            "restrictions_source": restr_path,
             "field_store_revenue": self.cb_store_rev.currentField() if stores_path else "",
             "ws_radius_m": self.sp_ws_radius.value(),
             "ws_min_score": self.sp_ws_min.value(),
@@ -1540,6 +1705,7 @@ class TerritorioH3DockWidget(QDockWidget):
         self.btn_overview.setEnabled(True)
         self.btn_inspect_guided.setEnabled(True)
         self.btn_inspect_tab3.setEnabled(True)
+        self.btn_poly_tool.setEnabled(True)
         self.btn_export_field.setEnabled(bool(res.get("top_cells")))
 
         loaded = load_results_into_project(
@@ -1593,6 +1759,7 @@ class TerritorioH3DockWidget(QDockWidget):
             "field_comp_attr": self.cb_comp_attr.currentField() if comp_path else "",
             "huff_beta": self.sp_beta.value(),
             "maxcap_radius_m": self.sp_maxcap.value(),
+            "exclusivity_radius_m": self.sp_exclusivity_m.value(),
             "ticket_medio": self.sp_ticket.value(),
             "study_title": self.txt_title.text().strip(),
             "business_question": self.txt_question.text().strip(),
@@ -1681,5 +1848,10 @@ class TerritorioH3DockWidget(QDockWidget):
             self.btn_pick.setChecked(False)
         if self.btn_inspect_guided.isChecked() or self.btn_inspect_tab3.isChecked():
             self.btn_inspect_tab3.setChecked(False)
+        if self.btn_poly_tool.isChecked():
+            self.btn_poly_tool.setChecked(False)
+        if self._poly_tool is not None:
+            self._poly_tool.reset()
+            self._poly_tool = None
         if self._worker is not None and self._worker.isRunning():
             self._worker.wait(1500)
